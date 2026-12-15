@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: goldinho-mcp
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: GOLDINHO_ACCESS_PASSWORD
+        sync: false
+      - key: OAUTH_SIGNING_SECRET
+        generateValue: true
+      - key: WORKER_TOKEN
+        generateValue: true
+      - key: MCP_BEARER_TOKEN
+        generateValue: true
