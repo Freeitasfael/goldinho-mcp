@@ -27,6 +27,7 @@ Env:
                             derived from request when unset)
   PORT                      listen port (Render sets this)
 """
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -202,10 +203,21 @@ async def token(request: Request):
 
 # ------------------------------------------------------------------ MCP ----
 
+POLL_GUIDANCE = (
+    "IMPORTANTE — protocolo de espera: o Goldinho atende a fila a cada ~3 minutos "
+    "e a geração leva 1-2 min, então o total costuma ser 3-6 min (vídeo pode levar "
+    "um pouco mais). Depois de pedir, chame status_pedido repetidamente, na mesma "
+    "resposta, até o resultado ficar pronto ou passarem ~10 minutos. Cada chamada "
+    "de status_pedido já espera até ~25s no servidor, então é só chamar de novo "
+    "quando retornar 'pendente'. NÃO encerre sua resposta dizendo apenas que está "
+    "pendente, e não peça ao usuário para esperar e voltar depois: continue "
+    "consultando até entregar o resultado."
+)
+
 TOOLS = [
     {
         "name": "pedir_imagem",
-        "description": "Pede ao Goldinho (agente pessoal do Rafael) para gerar uma imagem. Retorna um id de pedido; depois use status_pedido com esse id para receber a imagem pronta. A geração leva de alguns segundos a poucos minutos.",
+        "description": "Pede ao Goldinho (agente pessoal do Rafael) para gerar uma imagem. Retorna um id de pedido; depois use status_pedido com esse id para receber a imagem pronta. " + POLL_GUIDANCE,
         "inputSchema": {"type": "object", "properties": {
             "descricao": {"type": "string", "description": "Descrição detalhada da imagem (pt-BR). Diga se não deve ter texto."},
             "formato": {"type": "string", "description": "Proporção: 16:9, 9:16, 1:1, 4:5...", "default": "16:9"}},
@@ -213,21 +225,21 @@ TOOLS = [
     },
     {
         "name": "pedir_video",
-        "description": "Pede ao Goldinho para gerar um vídeo curto (~10s por clipe). Retorna um id; use status_pedido para receber o link do vídeo pronto.",
+        "description": "Pede ao Goldinho para gerar um vídeo curto (~10s por clipe). Retorna um id; use status_pedido para receber o link do vídeo pronto. " + POLL_GUIDANCE,
         "inputSchema": {"type": "object", "properties": {
             "descricao": {"type": "string", "description": "Descrição detalhada do vídeo (pt-BR), incluindo vertical 9:16 ou horizontal 16:9."}},
             "required": ["descricao"]},
     },
     {
         "name": "pedir_audio",
-        "description": "Pede ao Goldinho para gerar um áudio (narração/voz). Retorna um id; use status_pedido para receber o link do áudio pronto.",
+        "description": "Pede ao Goldinho para gerar um áudio (narração/voz). Retorna um id; use status_pedido para receber o link do áudio pronto. " + POLL_GUIDANCE,
         "inputSchema": {"type": "object", "properties": {
             "descricao": {"type": "string", "description": "Texto a narrar e/ou descrição da voz e do tom (pt-BR)."}},
             "required": ["descricao"]},
     },
     {
         "name": "status_pedido",
-        "description": "Verifica um pedido feito ao Goldinho. Se a imagem estiver pronta, ela é retornada aqui. Vídeo/áudio retornam o link de download. Se ainda estiver gerando, aguarde e chame de novo.",
+        "description": "Verifica um pedido feito ao Goldinho. Esta chamada espera até ~25s no servidor antes de responder. Se a imagem estiver pronta, ela é retornada aqui. Vídeo/áudio retornam o link de download. Se retornar 'pendente', chame status_pedido de novo imediatamente e continue até ficar pronto ou passarem ~10 minutos desde o pedido. Não desista na primeira resposta pendente.",
         "inputSchema": {"type": "object", "properties": {
             "id": {"type": "string", "description": "Id retornado por pedir_imagem/pedir_video/pedir_audio."}},
             "required": ["id"]},
@@ -237,7 +249,7 @@ TOOLS = [
 KIND = {"pedir_imagem": "imagem", "pedir_video": "video", "pedir_audio": "audio"}
 
 
-def tool_call(name, args, request):
+async def tool_call(name, args, request):
     if name in KIND:
         rid = uuid.uuid4().hex[:12]
         with db() as conn:
@@ -246,16 +258,38 @@ def tool_call(name, args, request):
                 (rid, KIND[name], args.get("descricao", ""), args.get("formato", ""), time.time()),
             )
         return [{"type": "text", "text": (
-            f"Pedido registrado. id={rid}. O Goldinho já foi acionado e está gerando. "
-            f"Chame status_pedido com id={rid} em alguns instantes para receber o resultado.")}]
+            f"Pedido registrado. id={rid}. O Goldinho atende a fila a cada ~3 minutos "
+            f"e a geração leva 1-2 min, então o resultado costuma chegar em 3-6 min. "
+            f"Agora chame status_pedido com id={rid} e continue chamando, na mesma "
+            f"resposta, até ficar pronto. Cada chamada de status_pedido espera até "
+            f"~25s no servidor. Não encerre sua resposta só com 'pendente'.")}]
     if name == "status_pedido":
         rid = args.get("id", "")
-        with db() as conn:
-            row = conn.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
-        if not row:
-            return [{"type": "text", "text": f"Pedido {rid} não encontrado."}]
+        row = None
+        # Long-poll: espera até ~25s (checando a cada 2s) para o Claude não
+        # precisar disparar dezenas de chamadas rápidas nem desistir cedo.
+        deadline = time.time() + 25
+        while True:
+            with db() as conn:
+                row = conn.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
+            if not row:
+                return [{"type": "text", "text": f"Pedido {rid} não encontrado. Ele pode ter se perdido num reinício do servidor — faça o pedido de novo."}]
+            if row["status"] == "done" and row["file_path"] and os.path.isfile(row["file_path"]):
+                break
+            if time.time() >= deadline:
+                break
+            await asyncio.sleep(2)
         if row["status"] != "done" or not row["file_path"] or not os.path.isfile(row["file_path"]):
-            return [{"type": "text", "text": f"Pedido {rid} ainda está sendo gerado pelo Goldinho. Aguarde um pouco e chame status_pedido de novo."}]
+            elapsed = int(time.time() - (row["created_at"] or time.time()))
+            if elapsed > 600:
+                return [{"type": "text", "text": (
+                    f"Pedido {rid} pendente há {elapsed}s (mais de 10 min). "
+                    f"Provavelmente o servidor reiniciou e o pedido se perdeu. "
+                    f"Faça o pedido de novo e avise o usuário do que aconteceu.")}]
+            return [{"type": "text", "text": (
+                f"Pedido {rid} ainda pendente (há {elapsed}s; o normal é 3-6 min no total). "
+                f"Chame status_pedido de novo agora, com o mesmo id, e continue até ficar pronto. "
+                f"Não encerre sua resposta ainda.")}]
         if row["tipo"] == "imagem":
             with open(row["file_path"], "rb") as fh:
                 data = base64.b64encode(fh.read()).decode()
@@ -296,8 +330,18 @@ async def mcp_endpoint(request: Request):
         result = {
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "goldinho", "version": "1.0.0"},
-            "instructions": "Ferramentas do Goldinho, agente pessoal do Rafael: peça imagens, vídeos e áudios com pedir_imagem/pedir_video/pedir_audio e receba com status_pedido usando o id retornado.",
+            "serverInfo": {"name": "goldinho", "version": "1.1.0"},
+            "instructions": (
+                "Ferramentas do Goldinho, agente pessoal do Rafael. Para gerar mídia: "
+                "1) chame pedir_imagem, pedir_video ou pedir_audio com uma descrição detalhada em pt-BR; "
+                "2) guarde o id retornado; 3) chame status_pedido com esse id repetidamente, na mesma "
+                "resposta, até o resultado ficar pronto. O Goldinho atende a fila a cada ~3 minutos e a "
+                "geração leva 1-2 min, então o total costuma ser 3-6 min. Cada chamada de status_pedido "
+                "espera até ~25s no servidor. Nunca encerre sua resposta dizendo apenas que está pendente "
+                "e nunca peça ao usuário para voltar depois: continue consultando até entregar a imagem, "
+                "o link do vídeo ou o link do áudio, ou até passarem ~10 minutos (nesse caso, peça de novo). "
+                "Responda ao usuário em pt-BR."
+            ),
         }
         return JSONResponse({"jsonrpc": "2.0", "id": mid, "result": result})
     if method == "tools/list":
@@ -305,7 +349,7 @@ async def mcp_endpoint(request: Request):
     if method == "tools/call":
         params = msg.get("params") or {}
         try:
-            content = tool_call(params.get("name", ""), params.get("arguments") or {}, request)
+            content = await tool_call(params.get("name", ""), params.get("arguments") or {}, request)
             return JSONResponse({"jsonrpc": "2.0", "id": mid, "result": {"content": content}})
         except Exception as exc:  # noqa: BLE001
             return JSONResponse({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": f"erro: {exc}"}], "isError": True}})
@@ -361,7 +405,7 @@ async def serve_file(request: Request):
 
 
 async def health(request: Request):
-    return JSONResponse({"ok": True, "service": "goldinho-mcp"})
+    return JSONResponse({"ok": True, "service": "goldinho-mcp", "version": "1.1.0"})
 
 
 app = Starlette(routes=[
