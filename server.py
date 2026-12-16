@@ -1,84 +1,377 @@
 #!/usr/bin/env python3
-"""Goldinho remote MCP server (Streamable HTTP, stateless).
+"""Goldinho remote MCP server (Streamable HTTP, stateless) — v1.2.0.
 
 Lets Claude (claude.ai custom connector / Claude Code) request assets
-(images, videos, audio) from Goldinho, the user's Muse agent.
+(images, videos, narration audio, sung music) from Goldinho, the user's
+Muse agent.
 
 Flow:
-  1. Claude calls pedir_imagem/pedir_video/pedir_audio -> request is queued,
-     returns a request id.
+  1. Claude calls pedir_imagem/pedir_video/pedir_audio/pedir_musica ->
+     request is queued, returns a request id. Identical requests still in
+     flight (or already done) return the existing id (idempotency).
   2. Goldinho's worker polls GET /worker/pending (X-Worker-Token auth),
-     generates the asset, uploads it via POST /worker/complete.
-  3. Claude calls status_pedido(id) -> when ready, images are returned as
-     MCP image content; video/audio return a download URL on this server.
+     claims work, generates assets (up to 3 in parallel), uploads results
+     via POST /worker/complete, and reports blockers/failures with a reason
+     via POST /worker/fail.
+  3. Claude calls status_pedido(id) -> distinct states: pendente (queued,
+     with position), processando, bloqueado (parked with the reason and the
+     step that unblocks it; resumes automatically), pronto, erro (final,
+     with reason), expirado (result past the retention window).
+
+Storage:
+  - Supabase (Postgres + Storage) when SUPABASE_URL and
+    SUPABASE_SERVICE_KEY are set: queue and results survive restarts and
+    redeploys.
+  - Local SQLite + files otherwise (ephemeral on hosts without a disk;
+    results expire after RETENTION_DAYS either way).
 
 Auth:
   - MCP endpoint: OAuth 2.0 (dynamic registration + authorization code +
     PKCE) with a shared access password, or a static bearer token
     (MCP_BEARER_TOKEN) for testing/Claude Code.
-  - Worker endpoints: X-Worker-Token header (WORKER_TOKEN env).
+  - Worker endpoints: X-Worker-Token header (WORKER_TOKEN env). Client
+    OAuth tokens are rejected there.
 
 Env:
   GOLDINHO_ACCESS_PASSWORD  password typed once in the OAuth login page
   OAUTH_SIGNING_SECRET      HMAC secret for access tokens
   MCP_BEARER_TOKEN          optional static token for /mcp
   WORKER_TOKEN              token for /worker/*
+  SUPABASE_URL              e.g. https://<ref>.supabase.co (optional)
+  SUPABASE_SERVICE_KEY      service_role key (optional; enables Supabase)
   PUBLIC_BASE_URL           e.g. https://goldinho-mcp.onrender.com (optional;
                             derived from request when unset)
+  DATA_DIR                  local storage dir (SQLite mode)
   PORT                      listen port (Render sets this)
 """
 import asyncio
 import base64
 import hashlib
 import hmac
-import html
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
 import uuid
 
+import httpx
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
+
+VERSION = "1.2.0"
+RETENTION_DAYS = 7
+RETENTION_SECS = RETENTION_DAYS * 24 * 3600
+CLAIM_STALE_SECS = 20 * 60
 
 ACCESS_PASSWORD = os.environ.get("GOLDINHO_ACCESS_PASSWORD", "")
 SIGNING_SECRET = os.environ.get("OAUTH_SIGNING_SECRET", secrets.token_hex(32))
 MCP_BEARER_TOKEN = os.environ.get("MCP_BEARER_TOKEN", "")
 WORKER_TOKEN = os.environ.get("WORKER_TOKEN", "")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
 
 DATA_DIR = os.environ.get("DATA_DIR", "/tmp/goldinho-mcp")
 os.makedirs(DATA_DIR, exist_ok=True)
-DB_PATH = os.path.join(DATA_DIR, "requests.db")
 FILES_DIR = os.path.join(DATA_DIR, "files")
 os.makedirs(FILES_DIR, exist_ok=True)
 
-
-def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+LAST_WORKER_POLL = 0.0
+CODES: dict[str, dict] = {}  # short-lived OAuth codes; a restart just means retrying login
 
 
-with db() as conn:
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS requests (
-            id TEXT PRIMARY KEY, tipo TEXT, descricao TEXT, formato TEXT,
-            status TEXT DEFAULT 'pending', file_path TEXT, mime TEXT,
-            created_at REAL, completed_at REAL)"""
+def request_hash(tipo: str, descricao: str, formato: str, referencia_url: str, params: dict) -> str:
+    norm = re.sub(r"\s+", " ", (descricao or "").strip().lower())
+    raw = json.dumps(
+        {"t": tipo, "d": norm, "f": (formato or "").strip(), "r": (referencia_url or "").strip(),
+         "p": params or {}},
+        sort_keys=True, ensure_ascii=False,
     )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS clients (
-            client_id TEXT PRIMARY KEY, client_secret TEXT, redirect_uris TEXT)"""
-    )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS codes (
-            code TEXT PRIMARY KEY, client_id TEXT, redirect_uri TEXT,
-            code_challenge TEXT, expires_at REAL)"""
-    )
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def now() -> float:
+    return time.time()
+
+
+# ----------------------------------------------------------------- Stores ----
+
+class SqliteStore:
+    name = "sqlite"
+
+    def __init__(self):
+        self.path = os.path.join(DATA_DIR, "requests.db")
+        with self._db() as conn:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS requests (
+                    id TEXT PRIMARY KEY, tipo TEXT, descricao TEXT, formato TEXT,
+                    referencia_url TEXT, params TEXT, hash TEXT,
+                    status TEXT DEFAULT 'pendente', motivo TEXT,
+                    tentativas INTEGER DEFAULT 0,
+                    file_path TEXT, mime TEXT,
+                    created_at REAL, updated_at REAL, completed_at REAL, expires_at REAL)"""
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS clients (
+                    client_id TEXT PRIMARY KEY, client_secret TEXT, redirect_uris TEXT)"""
+            )
+            # Migrate v1.1.x schema if present.
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(requests)")}
+            for col, ddl in [
+                ("referencia_url", "TEXT"), ("params", "TEXT"), ("hash", "TEXT"),
+                ("motivo", "TEXT"), ("tentativas", "INTEGER DEFAULT 0"),
+                ("updated_at", "REAL"), ("expires_at", "REAL"),
+            ]:
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE requests ADD COLUMN {col} {ddl}")
+            conn.execute("UPDATE requests SET status='pendente' WHERE status='pending'")
+            conn.execute("UPDATE requests SET status='pronto' WHERE status='done'")
+            rows = conn.execute(
+                "SELECT id, tipo, descricao, formato FROM requests WHERE hash IS NULL OR hash=''"
+            ).fetchall()
+            for r in rows:
+                conn.execute(
+                    "UPDATE requests SET hash=? WHERE id=?",
+                    (request_hash(r["tipo"], r["descricao"], r["formato"] or "", "", {}), r["id"]),
+                )
+            conn.execute(
+                "UPDATE requests SET expires_at=completed_at+? WHERE status='pronto' AND expires_at IS NULL",
+                (RETENTION_SECS,),
+            )
+
+    def _db(self):
+        conn = sqlite3.connect(self.path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    @staticmethod
+    def _row(r) -> dict | None:
+        if r is None:
+            return None
+        d = dict(r)
+        try:
+            d["params"] = json.loads(d.get("params") or "{}")
+        except Exception:
+            d["params"] = {}
+        d["storage_path"] = d.get("file_path")
+        return d
+
+    async def create_request(self, row: dict):
+        with self._db() as conn:
+            conn.execute(
+                """INSERT INTO requests (id, tipo, descricao, formato, referencia_url, params, hash,
+                    status, motivo, tentativas, file_path, mime, created_at, updated_at, completed_at, expires_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (row["id"], row["tipo"], row["descricao"], row.get("formato", ""),
+                 row.get("referencia_url", ""), json.dumps(row.get("params") or {}),
+                 row["hash"], row.get("status", "pendente"), row.get("motivo"),
+                 row.get("tentativas", 0), row.get("storage_path"), row.get("mime"),
+                 row["created_at"], row.get("updated_at", row["created_at"]),
+                 row.get("completed_at"), row.get("expires_at")),
+            )
+
+    async def get_request(self, rid: str) -> dict | None:
+        with self._db() as conn:
+            return self._row(conn.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone())
+
+    async def find_by_hash(self, h: str) -> dict | None:
+        with self._db() as conn:
+            return self._row(conn.execute(
+                """SELECT * FROM requests WHERE hash=? AND status IN ('pendente','processando','bloqueado','pronto')
+                   ORDER BY created_at DESC LIMIT 1""", (h,)).fetchone())
+
+    async def list_open(self) -> list[dict]:
+        with self._db() as conn:
+            rows = conn.execute(
+                """SELECT * FROM requests WHERE status IN ('pendente','bloqueado','processando')
+                   ORDER BY created_at ASC"""
+            ).fetchall()
+        return [self._row(r) for r in rows]
+
+    async def queue_position(self, created_at: float) -> int:
+        with self._db() as conn:
+            n = conn.execute(
+                "SELECT COUNT(*) FROM requests WHERE status IN ('pendente','processando') AND created_at<?",
+                (created_at,),
+            ).fetchone()[0]
+        return int(n) + 1
+
+    async def update_request(self, rid: str, fields: dict) -> bool:
+        fields = dict(fields)
+        if "params" in fields:
+            fields["params"] = json.dumps(fields["params"] or {})
+        if "storage_path" in fields:
+            fields["file_path"] = fields.pop("storage_path")
+        sets = ", ".join(f"{k}=?" for k in fields)
+        with self._db() as conn:
+            cur = conn.execute(f"UPDATE requests SET {sets} WHERE id=?", (*fields.values(), rid))
+        return cur.rowcount > 0
+
+    async def counts(self) -> dict:
+        with self._db() as conn:
+            rows = conn.execute("SELECT status, COUNT(*) c FROM requests GROUP BY status").fetchall()
+        return {r["status"]: r["c"] for r in rows}
+
+    async def save_file(self, rid: str, data: bytes, mime: str) -> str:
+        ext = MIME_EXT.get(mime, ".bin")
+        path = os.path.join(FILES_DIR, rid + ext)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    async def load_file(self, row: dict) -> bytes | None:
+        path = row.get("storage_path") or row.get("file_path")
+        if not path or not os.path.isfile(path):
+            return None
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    async def delete_file(self, row: dict):
+        path = row.get("storage_path") or row.get("file_path")
+        if path and os.path.isfile(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    async def create_client(self, client_id: str, client_secret: str, uris: list):
+        with self._db() as conn:
+            conn.execute("INSERT INTO clients VALUES (?,?,?)", (client_id, client_secret, json.dumps(uris)))
+
+    async def get_client(self, client_id: str) -> dict | None:
+        with self._db() as conn:
+            r = conn.execute("SELECT * FROM clients WHERE client_id=?", (client_id,)).fetchone()
+        if not r:
+            return None
+        d = dict(r)
+        d["redirect_uris"] = json.loads(d.get("redirect_uris") or "[]")
+        return d
+
+
+class SupabaseStore:
+    name = "supabase"
+    BUCKET = "goldinho-mcp"
+
+    def __init__(self):
+        self.base = SUPABASE_URL
+        self.headers = {
+            "apikey": SUPABASE_SERVICE_KEY,
+            "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+            "Content-Type": "application/json",
+        }
+        self.client = httpx.AsyncClient(timeout=30, trust_env=False)
+
+    async def _req(self, method: str, path: str, **kw) -> httpx.Response:
+        headers = {**self.headers, **kw.pop("headers", {})}
+        resp = await self.client.request(method, self.base + path, headers=headers, **kw)
+        resp.raise_for_status()
+        return resp
+
+    @staticmethod
+    def _row(d: dict | None) -> dict | None:
+        if not d:
+            return None
+        d = dict(d)
+        if isinstance(d.get("params"), str):
+            try:
+                d["params"] = json.loads(d["params"])
+            except Exception:
+                d["params"] = {}
+        return d
+
+    async def create_request(self, row: dict):
+        payload = {k: row.get(k) for k in (
+            "id", "tipo", "descricao", "formato", "referencia_url", "params", "hash",
+            "status", "motivo", "tentativas", "mime", "storage_path",
+            "created_at", "updated_at", "completed_at", "expires_at")}
+        await self._req("POST", "/rest/v1/goldinho_requests", json=payload,
+                        headers={**self.headers, "Prefer": "return=minimal"})
+
+    async def get_request(self, rid: str) -> dict | None:
+        resp = await self._req("GET", f"/rest/v1/goldinho_requests?id=eq.{rid}&select=*")
+        rows = resp.json()
+        return self._row(rows[0]) if rows else None
+
+    async def find_by_hash(self, h: str) -> dict | None:
+        resp = await self._req(
+            "GET",
+            f"/rest/v1/goldinho_requests?hash=eq.{h}&status=in.(pendente,processando,bloqueado,pronto)"
+            "&order=created_at.desc&limit=1&select=*")
+        rows = resp.json()
+        return self._row(rows[0]) if rows else None
+
+    async def list_open(self) -> list[dict]:
+        resp = await self._req(
+            "GET",
+            "/rest/v1/goldinho_requests?status=in.(pendente,bloqueado,processando)&order=created_at.asc&select=*")
+        return [self._row(r) for r in resp.json()]
+
+    async def queue_position(self, created_at: float) -> int:
+        resp = await self._req(
+            "GET",
+            f"/rest/v1/goldinho_requests?status=in.(pendente,processando)&created_at=lt.{created_at}&select=id",
+            headers={**self.headers, "Prefer": "count=exact", "Range": "0-0"})
+        cr = resp.headers.get("content-range", "*/0")
+        total = int(cr.rsplit("/", 1)[-1]) if "/" in cr else 0
+        return total + 1
+
+    async def update_request(self, rid: str, fields: dict) -> bool:
+        resp = await self._req("PATCH", f"/rest/v1/goldinho_requests?id=eq.{rid}", json=fields,
+                               headers={**self.headers, "Prefer": "return=representation"})
+        return len(resp.json()) > 0
+
+    async def counts(self) -> dict:
+        resp = await self._req("GET", "/rest/v1/goldinho_requests?select=status")
+        out: dict[str, int] = {}
+        for r in resp.json():
+            out[r["status"]] = out.get(r["status"], 0) + 1
+        return out
+
+    async def save_file(self, rid: str, data: bytes, mime: str) -> str:
+        ext = MIME_EXT.get(mime, ".bin")
+        path = rid + ext
+        await self._req("POST", f"/storage/v1/object/{self.BUCKET}/{path}", content=data,
+                        headers={**self.headers, "Content-Type": mime, "x-upsert": "true"})
+        return path
+
+    async def load_file(self, row: dict) -> bytes | None:
+        path = row.get("storage_path")
+        if not path:
+            return None
+        try:
+            resp = await self._req("GET", f"/storage/v1/object/{self.BUCKET}/{path}")
+            return resp.content
+        except httpx.HTTPStatusError:
+            return None
+
+    async def delete_file(self, row: dict):
+        path = row.get("storage_path")
+        if not path:
+            return
+        try:
+            await self._req("DELETE", f"/storage/v1/object/{self.BUCKET}/{path}")
+        except httpx.HTTPError:
+            pass
+
+    async def create_client(self, client_id: str, client_secret: str, uris: list):
+        await self._req("POST", "/rest/v1/goldinho_clients",
+                        json={"client_id": client_id, "client_secret": client_secret, "redirect_uris": uris},
+                        headers={**self.headers, "Prefer": "return=minimal"})
+
+    async def get_client(self, client_id: str) -> dict | None:
+        resp = await self._req("GET", f"/rest/v1/goldinho_clients?client_id=eq.{client_id}&select=*")
+        rows = resp.json()
+        return rows[0] if rows else None
+
+
+MIME_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
+            "video/mp4": ".mp4", "audio/mpeg": ".mp3", "audio/wav": ".wav"}
+
+STORE = SupabaseStore() if (SUPABASE_URL and SUPABASE_SERVICE_KEY) else SqliteStore()
 
 
 def base_url(request: Request) -> str:
@@ -87,6 +380,14 @@ def base_url(request: Request) -> str:
     proto = request.headers.get("x-forwarded-proto", request.url.scheme)
     host = request.headers.get("x-forwarded-host", request.headers.get("host", "localhost"))
     return f"{proto}://{host}"
+
+
+async def maybe_expire(row: dict) -> dict:
+    if row and row.get("status") == "pronto" and row.get("expires_at") and now() > row["expires_at"]:
+        await STORE.delete_file(row)
+        await STORE.update_request(row["id"], {"status": "expirado", "updated_at": now()})
+        row = {**row, "status": "expirado"}
+    return row
 
 
 # ---------------------------------------------------------------- OAuth ----
@@ -136,8 +437,7 @@ async def register(request: Request):
     client_id = "goldinho-" + secrets.token_hex(8)
     client_secret = secrets.token_hex(16)
     uris = body.get("redirect_uris", [])
-    with db() as conn:
-        conn.execute("INSERT INTO clients VALUES (?,?,?)", (client_id, client_secret, json.dumps(uris)))
+    await STORE.create_client(client_id, client_secret, uris)
     return JSONResponse({
         "client_id": client_id,
         "client_secret": client_secret,
@@ -170,12 +470,12 @@ async def authorize(request: Request):
     if not ACCESS_PASSWORD or not hmac.compare_digest(str(form.get("password", "")), ACCESS_PASSWORD):
         return HTMLResponse(LOGIN_PAGE.replace("{error}", '<p class="err">Senha incorreta.</p>'), status_code=401)
     code = secrets.token_urlsafe(24)
-    with db() as conn:
-        conn.execute(
-            "INSERT INTO codes VALUES (?,?,?,?,?)",
-            (code, params.get("client_id", ""), params.get("redirect_uri", ""),
-             params.get("code_challenge", ""), time.time() + 600),
-        )
+    CODES[code] = {
+        "client_id": params.get("client_id", ""),
+        "redirect_uri": params.get("redirect_uri", ""),
+        "code_challenge": params.get("code_challenge", ""),
+        "expires_at": time.time() + 600,
+    }
     redirect = params.get("redirect_uri", "")
     sep = "&" if "?" in redirect else "?"
     url = f"{redirect}{sep}code={code}"
@@ -188,10 +488,7 @@ async def token(request: Request):
     form = await request.form()
     code = str(form.get("code", ""))
     verifier = str(form.get("code_verifier", ""))
-    with db() as conn:
-        row = conn.execute("SELECT * FROM codes WHERE code=?", (code,)).fetchone()
-        if row:
-            conn.execute("DELETE FROM codes WHERE code=?", (code,))
+    row = CODES.pop(code, None)
     if not row or row["expires_at"] < time.time():
         return JSONResponse({"error": "invalid_grant"}, status_code=400)
     if row["code_challenge"]:
@@ -205,100 +502,177 @@ async def token(request: Request):
 
 POLL_GUIDANCE = (
     "IMPORTANTE — protocolo de espera: o Goldinho atende a fila a cada ~3 minutos "
-    "e a geração leva 1-2 min, então o total costuma ser 3-6 min (vídeo pode levar "
-    "um pouco mais). Depois de pedir, chame status_pedido repetidamente, na mesma "
-    "resposta, até o resultado ficar pronto ou passarem ~10 minutos. Cada chamada "
-    "de status_pedido já espera até ~25s no servidor, então é só chamar de novo "
-    "quando retornar 'pendente'. NÃO encerre sua resposta dizendo apenas que está "
-    "pendente, e não peça ao usuário para esperar e voltar depois: continue "
-    "consultando até entregar o resultado."
+    "e a geração leva 1-3 min, então o total costuma ser 3-6 min (vídeo e música "
+    "podem levar um pouco mais; em lotes grandes, os últimos podem levar 10-20 min). "
+    "Depois de pedir, chame status_pedido repetidamente, na mesma resposta, até o "
+    "resultado ficar pronto. Cada chamada de status_pedido já espera até ~25s no "
+    "servidor, então é só chamar de novo quando retornar 'pendente' ou 'processando'. "
+    "Se retornar 'bloqueado', o pedido NÃO se perdeu: ele fica estacionado com o "
+    "motivo e volta pra fila sozinho quando o bloqueio passar — avise o usuário do "
+    "motivo e não peça de novo (pedidos idênticos retornam o mesmo id). Se retornar "
+    "'erro', aí sim o pedido falhou de vez e pode ser refeito. NÃO encerre sua "
+    "resposta dizendo apenas que está pendente, e não peça ao usuário para esperar "
+    "e voltar depois: continue consultando até entregar o resultado ou até o status "
+    "virar 'bloqueado'/'erro'."
 )
 
 TOOLS = [
     {
         "name": "pedir_imagem",
-        "description": "Pede ao Goldinho (agente pessoal do Rafael) para gerar uma imagem. Retorna um id de pedido; depois use status_pedido com esse id para receber a imagem pronta. " + POLL_GUIDANCE,
+        "description": "Pede ao Goldinho (agente pessoal do Rafael) para gerar uma imagem. Retorna um id de pedido; depois use status_pedido com esse id para receber a imagem pronta. Pedidos idênticos em andamento retornam o mesmo id. " + POLL_GUIDANCE,
         "inputSchema": {"type": "object", "properties": {
             "descricao": {"type": "string", "description": "Descrição detalhada da imagem (pt-BR). Diga se não deve ter texto."},
-            "formato": {"type": "string", "description": "Proporção: 16:9, 9:16, 1:1, 4:5...", "default": "16:9"}},
+            "formato": {"type": "string", "description": "Proporção: 16:9, 9:16, 1:1, 4:5...", "default": "16:9"},
+            "referencia_url": {"type": "string", "description": "Opcional: URL pública de uma imagem de referência (personagem/estilo a manter)."}},
             "required": ["descricao"]},
     },
     {
         "name": "pedir_video",
-        "description": "Pede ao Goldinho para gerar um vídeo curto (~10s por clipe). Retorna um id; use status_pedido para receber o link do vídeo pronto. " + POLL_GUIDANCE,
+        "description": "Pede ao Goldinho para gerar um vídeo curto (~10s por clipe). Retorna um id; use status_pedido para receber o link do vídeo pronto. Para manter a mesma personagem entre clipes, passe referencia_url com a URL de um frame/imagem dela. " + POLL_GUIDANCE,
         "inputSchema": {"type": "object", "properties": {
-            "descricao": {"type": "string", "description": "Descrição detalhada do vídeo (pt-BR), incluindo vertical 9:16 ou horizontal 16:9."}},
+            "descricao": {"type": "string", "description": "Descrição detalhada do vídeo (pt-BR), incluindo vertical 9:16 ou horizontal 16:9 e a fala exata, se houver."},
+            "referencia_url": {"type": "string", "description": "Opcional: URL pública de imagem ou vídeo de referência da personagem a manter entre os clipes."}},
             "required": ["descricao"]},
     },
     {
         "name": "pedir_audio",
-        "description": "Pede ao Goldinho para gerar um áudio (narração/voz). Retorna um id; use status_pedido para receber o link do áudio pronto. " + POLL_GUIDANCE,
+        "description": "Pede ao Goldinho para gerar um áudio de NARRAÇÃO (voz falando um texto). Para música cantada com letra, use pedir_musica. Retorna um id; use status_pedido para receber o link do áudio pronto. " + POLL_GUIDANCE,
         "inputSchema": {"type": "object", "properties": {
             "descricao": {"type": "string", "description": "Texto a narrar e/ou descrição da voz e do tom (pt-BR)."}},
             "required": ["descricao"]},
     },
     {
-        "name": "status_pedido",
-        "description": "Verifica um pedido feito ao Goldinho. Esta chamada espera até ~25s no servidor antes de responder. Se a imagem estiver pronta, ela é retornada aqui. Vídeo/áudio retornam o link de download. Se retornar 'pendente', chame status_pedido de novo imediatamente e continue até ficar pronto ou passarem ~10 minutos desde o pedido. Não desista na primeira resposta pendente.",
+        "name": "pedir_musica",
+        "description": "Pede ao Goldinho para gerar uma MÚSICA cantada (com letra e estilo) pelo StorySong Studio do Rafael. Retorna um id; use status_pedido para receber o link do MP3 pronto. " + POLL_GUIDANCE,
         "inputSchema": {"type": "object", "properties": {
-            "id": {"type": "string", "description": "Id retornado por pedir_imagem/pedir_video/pedir_audio."}},
+            "descricao": {"type": "string", "description": "Tema da música e qualquer detalhe (pt-BR). Se já tiver a letra, passe também no campo letra."},
+            "letra": {"type": "string", "description": "Opcional: letra completa da música. Se não passar, o Goldinho escreve uma letra curta a partir do tema."},
+            "estilo": {"type": "string", "description": "Estilo musical. Um de: Louvor congregacional, Worship acústico, Gospel pop, Pagode gospel, Sertanejo gospel, Forró gospel, Balada romântica, Sertanejo romântico, MPB, Infantil alegre, Hino tradicional com coral.", "default": "Gospel pop"},
+            "voz": {"type": "string", "description": "feminina, masculina ou dueto.", "default": "feminina"},
+            "instrumental": {"type": "boolean", "description": "true para música só instrumental, sem voz.", "default": False}},
+            "required": ["descricao"]},
+    },
+    {
+        "name": "status_pedido",
+        "description": "Verifica um pedido feito ao Goldinho. Esta chamada espera até ~25s no servidor antes de responder. Estados possíveis: 'pendente' (na fila, com posição — chame de novo), 'processando' (gerando agora — chame de novo), 'bloqueado' (estacionado com o motivo; volta sozinho quando destravar — avise o usuário, não peça de novo), 'pronto' (imagem retornada aqui; vídeo/áudio/música retornam o link de download), 'erro' (falhou de vez, com o motivo; pode pedir de novo), 'expirado' (resultado passou da validade de 7 dias; peça de novo). Não desista na primeira resposta pendente.",
+        "inputSchema": {"type": "object", "properties": {
+            "id": {"type": "string", "description": "Id retornado por pedir_imagem/pedir_video/pedir_audio/pedir_musica."}},
             "required": ["id"]},
     },
 ]
 
-KIND = {"pedir_imagem": "imagem", "pedir_video": "video", "pedir_audio": "audio"}
+KIND = {"pedir_imagem": "imagem", "pedir_video": "video", "pedir_audio": "audio", "pedir_musica": "musica"}
+
+
+def fmt_elapsed(secs: float) -> str:
+    secs = int(max(0, secs))
+    if secs < 90:
+        return f"{secs}s"
+    return f"{secs // 60}min{secs % 60:02d}s"
 
 
 async def tool_call(name, args, request):
     if name in KIND:
+        tipo = KIND[name]
+        descricao = str(args.get("descricao", ""))
+        formato = str(args.get("formato", ""))
+        referencia_url = str(args.get("referencia_url", "") or "")
+        if referencia_url and not referencia_url.lower().startswith(("http://", "https://")):
+            referencia_url = ""
+        params: dict = {}
+        if tipo == "musica":
+            params = {
+                "letra": str(args.get("letra", "") or ""),
+                "estilo": str(args.get("estilo", "Gospel pop") or "Gospel pop"),
+                "voz": str(args.get("voz", "feminina") or "feminina"),
+                "instrumental": bool(args.get("instrumental", False)),
+            }
+        h = request_hash(tipo, descricao, formato, referencia_url, params)
+        existing = await STORE.find_by_hash(h)
+        if existing:
+            existing = await maybe_expire(existing)
+            if existing["status"] != "expirado":
+                rid = existing["id"]
+                if existing["status"] == "pronto":
+                    return [{"type": "text", "text": (
+                        f"Já existe um resultado idêntico pronto (id={rid}). "
+                        f"Chame status_pedido com id={rid} para recebê-lo.")}]
+                return [{"type": "text", "text": (
+                    f"Pedido idêntico já está na fila (id={rid}, estado: {existing['status']}). "
+                    f"Não criei um duplicado. Chame status_pedido com id={rid} e continue "
+                    f"chamando, na mesma resposta, até ficar pronto.")}]
         rid = uuid.uuid4().hex[:12]
-        with db() as conn:
-            conn.execute(
-                "INSERT INTO requests (id, tipo, descricao, formato, created_at) VALUES (?,?,?,?,?)",
-                (rid, KIND[name], args.get("descricao", ""), args.get("formato", ""), time.time()),
-            )
+        t = now()
+        await STORE.create_request({
+            "id": rid, "tipo": tipo, "descricao": descricao, "formato": formato,
+            "referencia_url": referencia_url, "params": params, "hash": h,
+            "status": "pendente", "motivo": None, "tentativas": 0,
+            "storage_path": None, "mime": None,
+            "created_at": t, "updated_at": t, "completed_at": None, "expires_at": None,
+        })
         return [{"type": "text", "text": (
             f"Pedido registrado. id={rid}. O Goldinho atende a fila a cada ~3 minutos "
-            f"e a geração leva 1-2 min, então o resultado costuma chegar em 3-6 min. "
+            f"(até 3 gerações em paralelo) e cada geração leva 1-3 min, então o resultado "
+            f"costuma chegar em 3-6 min (lotes grandes podem levar 10-20 min nos últimos). "
             f"Agora chame status_pedido com id={rid} e continue chamando, na mesma "
             f"resposta, até ficar pronto. Cada chamada de status_pedido espera até "
             f"~25s no servidor. Não encerre sua resposta só com 'pendente'.")}]
     if name == "status_pedido":
-        rid = args.get("id", "")
+        rid = str(args.get("id", ""))
         row = None
-        # Long-poll: espera até ~25s (checando a cada 2s) para o Claude não
-        # precisar disparar dezenas de chamadas rápidas nem desistir cedo.
         deadline = time.time() + 25
         while True:
-            with db() as conn:
-                row = conn.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
+            row = await STORE.get_request(rid)
             if not row:
-                return [{"type": "text", "text": f"Pedido {rid} não encontrado. Ele pode ter se perdido num reinício do servidor — faça o pedido de novo."}]
-            if row["status"] == "done" and row["file_path"] and os.path.isfile(row["file_path"]):
+                return [{"type": "text", "text": (
+                    f"Pedido {rid} não encontrado. Ele pode ter expirado ou o id está "
+                    f"errado — confira o id ou faça o pedido de novo.")}]
+            row = await maybe_expire(row)
+            if row["status"] in ("pronto", "bloqueado", "erro", "expirado"):
                 break
             if time.time() >= deadline:
                 break
             await asyncio.sleep(2)
-        if row["status"] != "done" or not row["file_path"] or not os.path.isfile(row["file_path"]):
-            elapsed = int(time.time() - (row["created_at"] or time.time()))
-            if elapsed > 600:
+        elapsed = fmt_elapsed(now() - (row.get("created_at") or now()))
+        status = row["status"]
+        if status == "pronto":
+            data = await STORE.load_file(row)
+            if data is None:
                 return [{"type": "text", "text": (
-                    f"Pedido {rid} pendente há {elapsed}s (mais de 10 min). "
-                    f"Provavelmente o servidor reiniciou e o pedido se perdeu. "
-                    f"Faça o pedido de novo e avise o usuário do que aconteceu.")}]
+                    f"Pedido {rid} consta pronto, mas o arquivo não foi encontrado no "
+                    f"armazenamento. Faça o pedido de novo e avise o usuário.")}]
+            if row["tipo"] == "imagem":
+                return [
+                    {"type": "text", "text": f"Imagem pronta (pedido {rid}):"},
+                    {"type": "image", "data": base64.b64encode(data).decode(),
+                     "mimeType": row.get("mime") or "image/jpeg"},
+                ]
+            url = f"{base_url(request)}/files/{rid}"
+            return [{"type": "text", "text": f"Pronto! Baixe aqui: {url} (link válido por {RETENTION_DAYS} dias)"}]
+        if status == "bloqueado":
             return [{"type": "text", "text": (
-                f"Pedido {rid} ainda pendente (há {elapsed}s; o normal é 3-6 min no total). "
-                f"Chame status_pedido de novo agora, com o mesmo id, e continue até ficar pronto. "
-                f"Não encerre sua resposta ainda.")}]
-        if row["tipo"] == "imagem":
-            with open(row["file_path"], "rb") as fh:
-                data = base64.b64encode(fh.read()).decode()
-            return [
-                {"type": "text", "text": f"Imagem pronta (pedido {rid}):"},
-                {"type": "image", "data": data, "mimeType": row["mime"] or "image/jpeg"},
-            ]
-        url = f"{base_url(request)}/files/{rid}"
-        return [{"type": "text", "text": f"Pronto! Baixe aqui: {url}"}]
+                f"Pedido {rid} BLOQUEADO (na fila há {elapsed}). Motivo: {row.get('motivo') or 'bloqueio temporário'}. "
+                f"O pedido não se perdeu: assim que o bloqueio passar, ele volta pra fila e é "
+                f"atendido automaticamente, sem precisar pedir de novo. Avise o usuário do motivo "
+                f"e, se quiser, chame status_pedido de novo em alguns minutos.")}]
+        if status == "erro":
+            return [{"type": "text", "text": (
+                f"Pedido {rid} falhou (erro). Motivo: {row.get('motivo') or 'falha na geração'}. "
+                f"Avise o usuário e, se fizer sentido, faça um novo pedido (ajustando a descrição, se o motivo indicar).")}]
+        if status == "expirado":
+            return [{"type": "text", "text": (
+                f"Pedido {rid} expirou: o resultado ficou disponível por {RETENTION_DAYS} dias e foi removido. "
+                f"Faça o pedido de novo se ainda precisar.")}]
+        # pendente / processando
+        pos = await STORE.queue_position(row.get("created_at") or now())
+        worker_note = ""
+        if LAST_WORKER_POLL:
+            worker_note = f" Última verificação do atendente: há {fmt_elapsed(now() - LAST_WORKER_POLL)}."
+        estado = "sendo gerado agora" if status == "processando" else f"na fila (posição {pos})"
+        return [{"type": "text", "text": (
+            f"Pedido {rid} {estado}, há {elapsed} no total (o normal é 3-6 min; lotes grandes, "
+            f"até 10-20 min nos últimos).{worker_note} Chame status_pedido de novo agora, com o "
+            f"mesmo id, e continue até ficar pronto. Não encerre sua resposta ainda.")}]
     return [{"type": "text", "text": f"Ferramenta desconhecida: {name}"}]
 
 
@@ -330,16 +704,20 @@ async def mcp_endpoint(request: Request):
         result = {
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "goldinho", "version": "1.1.0"},
+            "serverInfo": {"name": "goldinho", "version": VERSION},
             "instructions": (
                 "Ferramentas do Goldinho, agente pessoal do Rafael. Para gerar mídia: "
-                "1) chame pedir_imagem, pedir_video ou pedir_audio com uma descrição detalhada em pt-BR; "
-                "2) guarde o id retornado; 3) chame status_pedido com esse id repetidamente, na mesma "
-                "resposta, até o resultado ficar pronto. O Goldinho atende a fila a cada ~3 minutos e a "
-                "geração leva 1-2 min, então o total costuma ser 3-6 min. Cada chamada de status_pedido "
-                "espera até ~25s no servidor. Nunca encerre sua resposta dizendo apenas que está pendente "
-                "e nunca peça ao usuário para voltar depois: continue consultando até entregar a imagem, "
-                "o link do vídeo ou o link do áudio, ou até passarem ~10 minutos (nesse caso, peça de novo). "
+                "1) chame pedir_imagem, pedir_video, pedir_audio (narração) ou pedir_musica (música cantada) "
+                "com uma descrição detalhada em pt-BR — em vídeo/imagem, use referencia_url para manter a mesma "
+                "personagem entre clipes; 2) guarde o id retornado (pedidos idênticos retornam o mesmo id, "
+                "sem duplicar); 3) chame status_pedido com esse id repetidamente, na mesma resposta, até o "
+                "resultado ficar pronto. O Goldinho atende a fila a cada ~3 minutos (até 3 gerações em "
+                "paralelo) e cada geração leva 1-3 min, então o total costuma ser 3-6 min (lotes grandes, "
+                "10-20 min nos últimos). Cada chamada de status_pedido espera até ~25s no servidor. Se o "
+                "status virar 'bloqueado', o pedido não se perdeu: avise o usuário do motivo e não peça de "
+                "novo — ele volta sozinho quando destravar. Se virar 'erro', pode pedir de novo. Nunca "
+                "encerre sua resposta dizendo apenas que está pendente e nunca peça ao usuário para voltar "
+                "depois: continue consultando até entregar a imagem, o link do vídeo/áudio ou o link do MP3. "
                 "Responda ao usuário em pt-BR."
             ),
         }
@@ -364,48 +742,129 @@ def worker_authorized(request: Request) -> bool:
     return bool(WORKER_TOKEN) and hmac.compare_digest(request.headers.get("x-worker-token", ""), WORKER_TOKEN)
 
 
+def public_row(r: dict) -> dict:
+    return {k: r.get(k) for k in (
+        "id", "tipo", "descricao", "formato", "referencia_url", "params", "hash",
+        "status", "motivo", "tentativas", "created_at", "updated_at")}
+
+
 async def worker_pending(request: Request):
+    global LAST_WORKER_POLL
     if not worker_authorized(request):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-    with db() as conn:
-        rows = conn.execute("SELECT id, tipo, descricao, formato, created_at FROM requests WHERE status='pending' ORDER BY created_at").fetchall()
-    return JSONResponse({"pending": [dict(r) for r in rows]})
+    LAST_WORKER_POLL = now()
+    rows = await STORE.list_open()
+    return JSONResponse({"pending": [public_row(r) for r in rows]})
+
+
+async def worker_claim(request: Request):
+    if not worker_authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    body = await request.json()
+    rid = str(body.get("id", ""))
+    row = await STORE.get_request(rid)
+    if not row:
+        return JSONResponse({"error": "request not found"}, status_code=404)
+    if row["status"] == "processando" and now() - (row.get("updated_at") or 0) < CLAIM_STALE_SECS:
+        return JSONResponse({"error": "already claimed"}, status_code=409)
+    if row["status"] not in ("pendente", "bloqueado", "processando"):
+        return JSONResponse({"error": f"cannot claim status {row['status']}"}, status_code=409)
+    await STORE.update_request(rid, {
+        "status": "processando", "tentativas": int(row.get("tentativas") or 0) + 1, "updated_at": now()})
+    return JSONResponse({"ok": True, "request": public_row(await STORE.get_request(rid))})
 
 
 async def worker_complete(request: Request):
     if not worker_authorized(request):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     body = await request.json()
-    rid = body.get("id", "")
+    rid = str(body.get("id", ""))
+    row = await STORE.get_request(rid)
+    if not row:
+        return JSONResponse({"error": "request not found"}, status_code=404)
     data = base64.b64decode(body.get("data_base64", ""))
     mime = body.get("mime", "application/octet-stream")
-    ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
-           "video/mp4": ".mp4", "audio/mpeg": ".mp3", "audio/wav": ".wav"}.get(mime, ".bin")
-    path = os.path.join(FILES_DIR, rid + ext)
-    with open(path, "wb") as fh:
-        fh.write(data)
-    with db() as conn:
-        cur = conn.execute(
-            "UPDATE requests SET status='done', file_path=?, mime=?, completed_at=? WHERE id=?",
-            (path, mime, time.time(), rid),
-        )
-    if cur.rowcount == 0:
-        return JSONResponse({"error": "request not found"}, status_code=404)
+    path = await STORE.save_file(rid, data, mime)
+    t = now()
+    await STORE.update_request(rid, {
+        "status": "pronto", "motivo": None, "storage_path": path, "mime": mime,
+        "completed_at": t, "expires_at": t + RETENTION_SECS, "updated_at": t})
     return JSONResponse({"ok": True, "id": rid})
+
+
+async def worker_fail(request: Request):
+    if not worker_authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    body = await request.json()
+    rid = str(body.get("id", ""))
+    row = await STORE.get_request(rid)
+    if not row:
+        return JSONResponse({"error": "request not found"}, status_code=404)
+    bloqueado = bool(body.get("bloqueado", False))
+    await STORE.update_request(rid, {
+        "status": "bloqueado" if bloqueado else "erro",
+        "motivo": str(body.get("motivo", "") or "sem motivo informado"),
+        "updated_at": now()})
+    return JSONResponse({"ok": True, "id": rid, "status": "bloqueado" if bloqueado else "erro"})
+
+
+async def worker_import(request: Request):
+    """Restore queued requests (e.g. after a redeploy wiped local storage)."""
+    if not worker_authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    body = await request.json()
+    imported = 0
+    for item in body.get("requests", []):
+        rid = str(item.get("id", ""))
+        if not rid or await STORE.get_request(rid):
+            continue
+        tipo = str(item.get("tipo", "imagem"))
+        descricao = str(item.get("descricao", ""))
+        formato = str(item.get("formato", "") or "")
+        referencia_url = str(item.get("referencia_url", "") or "")
+        params = item.get("params") or {}
+        created = float(item.get("created_at") or now())
+        status = str(item.get("status", "pendente"))
+        if status in ("pending",):
+            status = "pendente"
+        if status not in ("pendente", "bloqueado"):
+            status = "pendente"
+        await STORE.create_request({
+            "id": rid, "tipo": tipo, "descricao": descricao, "formato": formato,
+            "referencia_url": referencia_url, "params": params,
+            "hash": request_hash(tipo, descricao, formato, referencia_url, params),
+            "status": status, "motivo": item.get("motivo"), "tentativas": 0,
+            "storage_path": None, "mime": None,
+            "created_at": created, "updated_at": now(),
+            "completed_at": None, "expires_at": None})
+        imported += 1
+    return JSONResponse({"ok": True, "imported": imported})
 
 
 async def serve_file(request: Request):
     rid = request.path_params["rid"]
-    with db() as conn:
-        row = conn.execute("SELECT * FROM requests WHERE id=?", (rid,)).fetchone()
-    if not row or row["status"] != "done" or not row["file_path"] or not os.path.isfile(row["file_path"]):
+    row = await STORE.get_request(rid)
+    if not row:
         return JSONResponse({"error": "not found"}, status_code=404)
-    with open(row["file_path"], "rb") as fh:
-        return Response(fh.read(), media_type=row["mime"] or "application/octet-stream")
+    row = await maybe_expire(row)
+    if row["status"] == "expirado":
+        return JSONResponse({"error": "expired"}, status_code=410)
+    if row["status"] != "pronto":
+        return JSONResponse({"error": "not found"}, status_code=404)
+    data = await STORE.load_file(row)
+    if data is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return Response(data, media_type=row.get("mime") or "application/octet-stream")
 
 
 async def health(request: Request):
-    return JSONResponse({"ok": True, "service": "goldinho-mcp", "version": "1.1.0"})
+    counts = await STORE.counts()
+    return JSONResponse({
+        "ok": True, "service": "goldinho-mcp", "version": VERSION,
+        "storage": STORE.name,
+        "fila": {k: counts.get(k, 0) for k in ("pendente", "processando", "bloqueado")},
+        "ultimo_atendimento_worker": LAST_WORKER_POLL or None,
+    })
 
 
 app = Starlette(routes=[
@@ -418,7 +877,10 @@ app = Starlette(routes=[
     Route("/authorize", authorize, methods=["GET", "POST"]),
     Route("/token", token, methods=["POST"]),
     Route("/worker/pending", worker_pending, methods=["GET"]),
+    Route("/worker/claim", worker_claim, methods=["POST"]),
     Route("/worker/complete", worker_complete, methods=["POST"]),
+    Route("/worker/fail", worker_fail, methods=["POST"]),
+    Route("/worker/import", worker_import, methods=["POST"]),
     Route("/files/{rid}", serve_file, methods=["GET"]),
 ])
 
