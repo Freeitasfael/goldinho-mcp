@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Goldinho remote MCP server (Streamable HTTP, stateless) — v1.2.0.
+"""Goldinho remote MCP server (Streamable HTTP, stateless) — v1.3.0.
 
 Lets Claude (claude.ai custom connector / Claude Code) request assets
 (images, videos, narration audio, sung music) from Goldinho, the user's
@@ -17,6 +17,14 @@ Flow:
      with position), processando, bloqueado (parked with the reason and the
      step that unblocks it; resumes automatically), pronto, erro (final,
      with reason), expirado (result past the retention window).
+  4. Posts: Claude calls entregar_post (titulo, legenda, imagens by
+     pedido_id/url, optional agendar_para) -> stored as tipo='post' in
+     the same table, status pendente = awaiting Rafael's approval.
+     Goldinho's worker reads GET /worker/posts/pending, presents the
+     draft to Rafael, and reports the outcome via POST
+     /worker/posts/update (processando/pronto with link/bloqueado/erro).
+     Claude follows with status_post. Nothing publishes without
+     Rafael's approval. Identical posts return the existing id.
 
 Storage:
   - Supabase (Postgres + Storage) when SUPABASE_URL and
@@ -55,6 +63,7 @@ import secrets
 import sqlite3
 import time
 import uuid
+from datetime import datetime
 
 import httpx
 from starlette.applications import Starlette
@@ -62,9 +71,10 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 RETENTION_DAYS = 7
 RETENTION_SECS = RETENTION_DAYS * 24 * 3600
+POST_RETENTION_SECS = 90 * 24 * 3600  # published-post records (link) live longer
 CLAIM_STALE_SECS = 20 * 60
 
 ACCESS_PASSWORD = os.environ.get("GOLDINHO_ACCESS_PASSWORD", "")
@@ -195,7 +205,7 @@ class SqliteStore:
     async def queue_position(self, created_at: float) -> int:
         with self._db() as conn:
             n = conn.execute(
-                "SELECT COUNT(*) FROM requests WHERE status IN ('pendente','processando') AND created_at<?",
+                "SELECT COUNT(*) FROM requests WHERE status IN ('pendente','processando') AND (tipo IS NULL OR tipo<>'post') AND created_at<?",
                 (created_at,),
             ).fetchone()[0]
         return int(n) + 1
@@ -214,6 +224,12 @@ class SqliteStore:
     async def counts(self) -> dict:
         with self._db() as conn:
             rows = conn.execute("SELECT status, COUNT(*) c FROM requests GROUP BY status").fetchall()
+        return {r["status"]: r["c"] for r in rows}
+
+    async def posts_counts(self) -> dict:
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) c FROM requests WHERE tipo='post' GROUP BY status").fetchall()
         return {r["status"]: r["c"] for r in rows}
 
     async def save_file(self, rid: str, data: bytes, mime: str) -> str:
@@ -313,7 +329,7 @@ class SupabaseStore:
     async def queue_position(self, created_at: float) -> int:
         resp = await self._req(
             "GET",
-            f"/rest/v1/goldinho_requests?status=in.(pendente,processando)&created_at=lt.{created_at}&select=id",
+            f"/rest/v1/goldinho_requests?status=in.(pendente,processando)&tipo=neq.post&created_at=lt.{created_at}&select=id",
             headers={**self.headers, "Prefer": "count=exact", "Range": "0-0"})
         cr = resp.headers.get("content-range", "*/0")
         total = int(cr.rsplit("/", 1)[-1]) if "/" in cr else 0
@@ -326,6 +342,13 @@ class SupabaseStore:
 
     async def counts(self) -> dict:
         resp = await self._req("GET", "/rest/v1/goldinho_requests?select=status")
+        out: dict[str, int] = {}
+        for r in resp.json():
+            out[r["status"]] = out.get(r["status"], 0) + 1
+        return out
+
+    async def posts_counts(self) -> dict:
+        resp = await self._req("GET", "/rest/v1/goldinho_requests?tipo=eq.post&select=status")
         out: dict[str, int] = {}
         for r in resp.json():
             out[r["status"]] = out.get(r["status"], 0) + 1
@@ -383,6 +406,8 @@ def base_url(request: Request) -> str:
 
 
 async def maybe_expire(row: dict) -> dict:
+    if row and row.get("tipo") == "post":
+        return row
     if row and row.get("status") == "pronto" and row.get("expires_at") and now() > row["expires_at"]:
         await STORE.delete_file(row)
         await STORE.update_request(row["id"], {"status": "expirado", "updated_at": now()})
@@ -559,6 +584,28 @@ TOOLS = [
             "id": {"type": "string", "description": "Id retornado por pedir_imagem/pedir_video/pedir_audio/pedir_musica."}},
             "required": ["id"]},
     },
+    {
+        "name": "entregar_post",
+        "description": "Entrega ao Goldinho um post pronto para o Instagram do Rafael (legenda + imagens + data desejada), para ele aprovar e o Goldinho publicar ou agendar. Use DEPOIS de gerar as imagens com pedir_imagem e confirmar com status_pedido que estão prontas: passe os ids dos pedidos de imagem na ordem dos slides (ou URLs públicas de imagens). O post NÃO é publicado automaticamente: ele fica aguardando a aprovação do Rafael no chat com o Goldinho, e nada vai ao ar sem o ok dele. Retorna um id de post; use status_post para acompanhar (aguardando aprovação, publicado/agendado com o link, ou recusado com o motivo). Posts idênticos retornam o mesmo id, sem duplicar — não reenvie o mesmo post. Depois de entregar, avise o usuário que o post foi entregue e aguarda a aprovação dele; não precisa ficar consultando em loop, porque a aprovação acontece no tempo do Rafael.",
+        "inputSchema": {"type": "object", "properties": {
+            "titulo": {"type": "string", "description": "Nome curto do post, ex.: 'Seu testemunho'."},
+            "legenda": {"type": "string", "description": "Legenda completa e pronta do post (pt-BR), com hashtags. Sem preço, salvo se o usuário pedir."},
+            "conta": {"type": "string", "description": "Conta do Instagram sem @.", "default": "storysongplus"},
+            "imagens": {"type": "array", "description": "1 a 10 imagens na ordem dos slides (1 = post único, 2-10 = carrossel). Cada item: {pedido_id: id de um pedir_imagem já pronto} ou {url: URL pública http(s)}.",
+                        "items": {"type": "object", "properties": {
+                            "pedido_id": {"type": "string", "description": "Id retornado por pedir_imagem, já com status pronto."},
+                            "url": {"type": "string", "description": "URL pública da imagem (alternativa ao pedido_id)."}}}},
+            "agendar_para": {"type": "string", "description": "Opcional: data/hora desejada em ISO 8601 com fuso, ex.: 2026-12-17T19:00:00-03:00. Vazio = publicar logo após a aprovação."},
+            "texto_alternativo": {"type": "string", "description": "Opcional: texto alternativo (acessibilidade) das imagens."}},
+            "required": ["titulo", "legenda", "imagens"]},
+    },
+    {
+        "name": "status_post",
+        "description": "Verifica um post entregue com entregar_post. Estados: 'pendente' (aguardando a aprovação do Rafael — avise o usuário e não reenvie), 'processando' (aprovado, publicando/agendando — consulte de novo em alguns minutos), 'pronto' (publicado ou agendado, com o link), 'bloqueado' (aprovado mas travado por enquanto, com o motivo; retoma sozinho), 'erro' (recusado ou falhou, com o motivo; pode entregar uma versão ajustada).",
+        "inputSchema": {"type": "object", "properties": {
+            "id": {"type": "string", "description": "Id retornado por entregar_post."}},
+            "required": ["id"]},
+    },
 ]
 
 KIND = {"pedir_imagem": "imagem", "pedir_video": "video", "pedir_audio": "audio", "pedir_musica": "musica"}
@@ -628,6 +675,10 @@ async def tool_call(name, args, request):
                     f"Pedido {rid} não encontrado. Ele pode ter expirado ou o id está "
                     f"errado — confira o id ou faça o pedido de novo.")}]
             row = await maybe_expire(row)
+            if row.get("tipo") == "post":
+                return [{"type": "text", "text": (
+                    f"O id {rid} é de um post entregue, não de um pedido de mídia. "
+                    f"Use status_post com id={rid} para acompanhar a aprovação e a publicação.")}]
             if row["status"] in ("pronto", "bloqueado", "erro", "expirado"):
                 break
             if time.time() >= deadline:
@@ -673,6 +724,81 @@ async def tool_call(name, args, request):
             f"Pedido {rid} {estado}, há {elapsed} no total (o normal é 3-6 min; lotes grandes, "
             f"até 10-20 min nos últimos).{worker_note} Chame status_pedido de novo agora, com o "
             f"mesmo id, e continue até ficar pronto. Não encerre sua resposta ainda.")}]
+    if name == "entregar_post":
+        titulo = str(args.get("titulo", "") or "").strip()
+        legenda = str(args.get("legenda", "") or "").strip()
+        conta = str(args.get("conta", "storysongplus") or "storysongplus").strip().lstrip("@")
+        agendar_para = str(args.get("agendar_para", "") or "").strip()
+        texto_alternativo = str(args.get("texto_alternativo", "") or "").strip()
+        imagens_raw = args.get("imagens") or []
+        if not titulo or not legenda:
+            return [{"type": "text", "text": "Não entreguei o post: faltam titulo e/ou legenda. Passe um título curto e a legenda completa e pronta, e chame entregar_post de novo."}]
+        if not isinstance(imagens_raw, list) or not (1 <= len(imagens_raw) <= 10):
+            return [{"type": "text", "text": "Não entreguei o post: imagens precisa ser uma lista de 1 a 10 itens (1 = post único, 2-10 = carrossel), na ordem dos slides."}]
+        imagens = []
+        for i, item in enumerate(imagens_raw, 1):
+            if not isinstance(item, dict):
+                return [{"type": "text", "text": f"Não entreguei o post: o item {i} de imagens não é um objeto com pedido_id ou url."}]
+            pid = str(item.get("pedido_id", "") or "").strip()
+            url = str(item.get("url", "") or "").strip()
+            if pid:
+                img = await STORE.get_request(pid)
+                if not img or img.get("tipo") != "imagem":
+                    return [{"type": "text", "text": f"Não entreguei o post: o pedido de imagem {pid} (slide {i}) não foi encontrado. Confira o id retornado por pedir_imagem."}]
+                img = await maybe_expire(img)
+                if img["status"] != "pronto":
+                    return [{"type": "text", "text": f"Não entreguei o post ainda: a imagem do slide {i} (pedido {pid}) está '{img['status']}', não pronta. Chame status_pedido com esse id até ficar pronta e só então entregue o post."}]
+                imagens.append({"pedido_id": pid})
+            elif url.lower().startswith(("http://", "https://")):
+                imagens.append({"url": url})
+            else:
+                return [{"type": "text", "text": f"Não entreguei o post: o slide {i} precisa de pedido_id (de pedir_imagem) ou url pública http(s)."}]
+        if agendar_para:
+            try:
+                datetime.fromisoformat(agendar_para.replace("Z", "+00:00"))
+            except ValueError:
+                return [{"type": "text", "text": "Não entreguei o post: agendar_para precisa ser ISO 8601 com fuso, ex.: 2026-12-17T19:00:00-03:00. Ou deixe vazio para publicar logo após a aprovação."}]
+        params = {"conta": conta, "legenda": legenda, "imagens": imagens,
+                  "agendar_para": agendar_para, "texto_alternativo": texto_alternativo}
+        formato = "carrossel" if len(imagens) > 1 else "imagem"
+        h = request_hash("post", titulo, formato, "", params)
+        existing = await STORE.find_by_hash(h)
+        if existing:
+            rid = existing["id"]
+            return [{"type": "text", "text": f"Esse post idêntico já foi entregue (id={rid}, estado: {existing['status']}). Não criei duplicado. Use status_post com id={rid} para acompanhar."}]
+        rid = uuid.uuid4().hex[:12]
+        t = now()
+        await STORE.create_request({
+            "id": rid, "tipo": "post", "descricao": titulo, "formato": formato,
+            "referencia_url": "", "params": params, "hash": h,
+            "status": "pendente", "motivo": None, "tentativas": 0,
+            "storage_path": None, "mime": None,
+            "created_at": t, "updated_at": t, "completed_at": None, "expires_at": None,
+        })
+        quando = f"agendado para {agendar_para}" if agendar_para else "publicado logo após a aprovação"
+        return [{"type": "text", "text": f"Post entregue ao Goldinho. id={rid}. Ele aguarda a aprovação do Rafael (conta @{conta}, {len(imagens)} imagem(ns), {quando}). Nada é publicado sem o ok dele. Avise o usuário que o post foi entregue e aguarda a aprovação dele no chat com o Goldinho. Use status_post com id={rid} para saber quando for publicado/agendado (com o link) ou se for recusado. Não reenvie o mesmo post."}]
+    if name == "status_post":
+        rid = str(args.get("id", ""))
+        row = await STORE.get_request(rid)
+        if not row or row.get("tipo") != "post":
+            return [{"type": "text", "text": f"Post {rid} não encontrado. Confira o id retornado por entregar_post."}]
+        params = row.get("params") or {}
+        status = row["status"]
+        titulo = row.get("descricao") or ""
+        if status == "pendente":
+            return [{"type": "text", "text": f"Post {rid} ('{titulo}') aguardando a aprovação do Rafael. Ele aprova no chat com o Goldinho; nada é publicado antes disso. Não reenvie o post. Você pode encerrar sua resposta avisando o usuário que o post aguarda a aprovação dele, e consultar status_post de novo depois."}]
+        if status == "processando":
+            return [{"type": "text", "text": f"Post {rid} ('{titulo}') aprovado e sendo publicado/agendado agora. Consulte status_post de novo em alguns minutos para receber o link."}]
+        if status == "pronto":
+            link = params.get("link") or ""
+            resultado = params.get("resultado") or "publicado"
+            extra = f" Link: {link}" if link else ""
+            return [{"type": "text", "text": f"Post {rid} ('{titulo}') pronto: {resultado}.{extra} Avise o usuário."}]
+        if status == "bloqueado":
+            return [{"type": "text", "text": f"Post {rid} ('{titulo}') aprovado, mas bloqueado por enquanto. Motivo: {row.get('motivo') or 'bloqueio temporário'}. O Goldinho retoma sozinho quando destravar; avise o usuário do motivo e não reenvie o post."}]
+        if status == "erro":
+            return [{"type": "text", "text": f"Post {rid} ('{titulo}') não foi publicado. Motivo: {row.get('motivo') or 'recusado ou falha na publicação'}. Avise o usuário; se fizer sentido, entregue uma versão ajustada com entregar_post."}]
+        return [{"type": "text", "text": f"Post {rid} ('{titulo}') está em estado '{status}'. Consulte status_post de novo depois."}]
     return [{"type": "text", "text": f"Ferramenta desconhecida: {name}"}]
 
 
@@ -718,7 +844,11 @@ async def mcp_endpoint(request: Request):
                 "novo — ele volta sozinho quando destravar. Se virar 'erro', pode pedir de novo. Nunca "
                 "encerre sua resposta dizendo apenas que está pendente e nunca peça ao usuário para voltar "
                 "depois: continue consultando até entregar a imagem, o link do vídeo/áudio ou o link do MP3. "
-                "Responda ao usuário em pt-BR."
+                "Para entregar um post pronto do Instagram do Rafael: gere as imagens com pedir_imagem, "
+                "confirme cada uma pronta com status_pedido e chame entregar_post com título, legenda completa, "
+                "os ids das imagens na ordem dos slides e agendar_para opcional (ISO 8601 com fuso). O post "
+                "aguarda a aprovação do Rafael antes de publicar — depois de entregar, avise o usuário e use "
+                "status_post para acompanhar até sair o link. Responda ao usuário em pt-BR."
             ),
         }
         return JSONResponse({"jsonrpc": "2.0", "id": mid, "result": result})
@@ -753,7 +883,7 @@ async def worker_pending(request: Request):
     if not worker_authorized(request):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     LAST_WORKER_POLL = now()
-    rows = await STORE.list_open()
+    rows = [r for r in await STORE.list_open() if r.get("tipo") != "post"]
     return JSONResponse({"pending": [public_row(r) for r in rows]})
 
 
@@ -808,6 +938,43 @@ async def worker_fail(request: Request):
     return JSONResponse({"ok": True, "id": rid, "status": "bloqueado" if bloqueado else "erro"})
 
 
+async def worker_posts_pending(request: Request):
+    global LAST_WORKER_POLL
+    if not worker_authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    LAST_WORKER_POLL = now()
+    rows = [r for r in await STORE.list_open() if r.get("tipo") == "post"]
+    return JSONResponse({"posts": [public_row(r) for r in rows]})
+
+
+async def worker_posts_update(request: Request):
+    if not worker_authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    body = await request.json()
+    rid = str(body.get("id", ""))
+    row = await STORE.get_request(rid)
+    if not row or row.get("tipo") != "post":
+        return JSONResponse({"error": "post not found"}, status_code=404)
+    status = str(body.get("status", ""))
+    if status not in ("processando", "pronto", "bloqueado", "erro"):
+        return JSONResponse({"error": f"invalid post status {status}"}, status_code=400)
+    params = dict(row.get("params") or {})
+    if body.get("resultado"):
+        params["resultado"] = str(body["resultado"])
+    if body.get("link"):
+        params["link"] = str(body["link"])
+    t = now()
+    fields = {"status": status, "params": params, "updated_at": t}
+    if body.get("motivo") is not None:
+        fields["motivo"] = str(body["motivo"]) or None
+    if status == "pronto":
+        fields["completed_at"] = t
+        fields["expires_at"] = t + POST_RETENTION_SECS
+        fields["motivo"] = None
+    await STORE.update_request(rid, fields)
+    return JSONResponse({"ok": True, "id": rid, "status": status})
+
+
 async def worker_import(request: Request):
     """Restore queued requests (e.g. after a redeploy wiped local storage)."""
     if not worker_authorized(request):
@@ -859,10 +1026,12 @@ async def serve_file(request: Request):
 
 async def health(request: Request):
     counts = await STORE.counts()
+    posts = await STORE.posts_counts()
     return JSONResponse({
         "ok": True, "service": "goldinho-mcp", "version": VERSION,
         "storage": STORE.name,
         "fila": {k: counts.get(k, 0) for k in ("pendente", "processando", "bloqueado")},
+        "posts": {k: posts.get(k, 0) for k in ("pendente", "processando", "bloqueado", "pronto", "erro")},
         "ultimo_atendimento_worker": LAST_WORKER_POLL or None,
     })
 
@@ -880,6 +1049,8 @@ app = Starlette(routes=[
     Route("/worker/claim", worker_claim, methods=["POST"]),
     Route("/worker/complete", worker_complete, methods=["POST"]),
     Route("/worker/fail", worker_fail, methods=["POST"]),
+    Route("/worker/posts/pending", worker_posts_pending, methods=["GET"]),
+    Route("/worker/posts/update", worker_posts_update, methods=["POST"]),
     Route("/worker/import", worker_import, methods=["POST"]),
     Route("/files/{rid}", serve_file, methods=["GET"]),
 ])
