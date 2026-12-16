@@ -8,6 +8,8 @@ Usage:
   ... python3 worker.py complete <id> <file>
   ... python3 worker.py fail <id> "<motivo>" [--bloqueado]
   ... python3 worker.py import <arquivo.json>   # {"requests":[...]} ou {"pending":[...]}
+  ... python3 worker.py posts-pending
+  ... python3 worker.py post-update <id> <processando|pronto|bloqueado|erro> [motivo] [--link URL] [--resultado TXT]
 """
 import base64
 import json
@@ -63,8 +65,29 @@ def main():
             data = json.load(fh)
         items = data.get("requests") or data.get("pending") or []
         print(json.dumps(call("/worker/import", {"requests": items})))
+    elif cmd == "posts-pending":
+        print(json.dumps(call("/worker/posts/pending"), ensure_ascii=False, indent=2))
+    elif cmd == "post-update":
+        rid, status = sys.argv[2], sys.argv[3]
+        rest = sys.argv[4:]
+        payload = {"id": rid, "status": status}
+        motivo_parts = []
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--link" and i + 1 < len(rest):
+                payload["link"] = rest[i + 1]
+                i += 2
+            elif rest[i] == "--resultado" and i + 1 < len(rest):
+                payload["resultado"] = rest[i + 1]
+                i += 2
+            else:
+                motivo_parts.append(rest[i])
+                i += 1
+        if motivo_parts:
+            payload["motivo"] = " ".join(motivo_parts)
+        print(json.dumps(call("/worker/posts/update", payload), ensure_ascii=False))
     else:
-        sys.exit("uso: worker.py pending | claim <id> | complete <id> <arquivo> | fail <id> <motivo> [--bloqueado] | import <arquivo.json>")
+        sys.exit("uso: worker.py pending | claim <id> | complete <id> <arquivo> | fail <id> <motivo> [--bloqueado] | import <arquivo.json> | posts-pending | post-update <id> <status> [motivo] [--link URL] [--resultado TXT]")
 
 
 if __name__ == "__main__":
