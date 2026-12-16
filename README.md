@@ -1,31 +1,57 @@
 # Goldinho MCP (remoto)
 
 Servidor MCP remoto do **Goldinho**, o agente pessoal do Rafael. Permite que o
-Claude (claude.ai / Claude Code) peça imagens, vídeos e áudios ao Goldinho.
+Claude (claude.ai / Claude Code) peça imagens, vídeos, narrações e músicas ao
+Goldinho.
 
 ## Ferramentas
 
-- `pedir_imagem(descricao, formato)` — pede uma imagem, retorna um id
-- `pedir_video(descricao)` — pede um vídeo curto, retorna um id
-- `pedir_audio(descricao)` — pede um áudio/narração, retorna um id
+- `pedir_imagem(descricao, formato, referencia_url?)` — pede uma imagem, retorna um id
+- `pedir_video(descricao, referencia_url?)` — pede um vídeo curto, retorna um id
+- `pedir_audio(descricao)` — pede uma narração/voz, retorna um id
+- `pedir_musica(descricao, letra?, estilo, voz, instrumental)` — pede uma música
+  cantada pelo StorySong Studio, retorna um id
 - `status_pedido(id)` — recebe o resultado (imagem volta na conversa;
-  vídeo/áudio retornam link de download)
+  vídeo/áudio/música retornam link de download válido por 7 dias)
+
+Pedidos idênticos em andamento (ou já prontos) retornam o mesmo id — sem
+duplicar geração. `referencia_url` aceita a URL pública de uma imagem/vídeo
+para manter a mesma personagem entre clipes.
+
+## Estados do pedido
+
+`pendente` (na fila, com posição) → `processando` → `pronto`. Se algo externo
+impede a geração (limite de geração, token não ativado, créditos), o pedido
+fica `bloqueado` com o motivo e volta pra fila sozinho quando o bloqueio
+passa — nunca some nem fica "pendente para sempre". Falha definitiva vira
+`erro` com o motivo. Resultados expiram após 7 dias (`expirado`).
 
 ## Como funciona
 
 1. O Claude chama `pedir_*` → o pedido entra na fila deste servidor.
-2. O Goldinho (worker) consulta `/worker/pending`, gera o asset e envia de
-   volta em `/worker/complete`.
-3. O Claude chama `status_pedido(id)` e recebe o asset.
+2. O Goldinho (worker, a cada ~3 min) consulta `/worker/pending`, reserva o
+   pedido (`/worker/claim`), gera até 3 assets em paralelo e envia o
+   resultado em `/worker/complete` — ou o motivo em `/worker/fail`.
+3. O Claude chama `status_pedido(id)` e recebe o asset ou o estado real.
+
+## Fila persistente (Supabase)
+
+Com `SUPABASE_URL` + `SUPABASE_SERVICE_KEY` definidos, a fila e os arquivos
+vivem no Supabase (Postgres + Storage) e sobrevivem a restarts e redeploys.
+Sem essas variáveis, o servidor usa SQLite local (efêmero em hosts sem
+disco). Para ativar: rode `supabase.sql` no SQL Editor do projeto e defina
+as duas variáveis no serviço.
 
 ## Segurança
 
 - Endpoint MCP protegido por OAuth 2.0 (senha de acesso do Rafael).
-- Endpoints de worker protegidos por token próprio.
+- Endpoints de worker protegidos por token próprio (tokens do cliente MCP
+  são recusados ali).
 - Segredos só via variáveis de ambiente — nada no código.
 
 ## Deploy (Render)
 
 `render.yaml` define o serviço. Variáveis necessárias:
 `GOLDINHO_ACCESS_PASSWORD`, `OAUTH_SIGNING_SECRET`, `WORKER_TOKEN`,
-`MCP_BEARER_TOKEN` (opcional).
+`MCP_BEARER_TOKEN` (opcional), `SUPABASE_URL` e `SUPABASE_SERVICE_KEY`
+(opcionais, ativam a fila persistente).
