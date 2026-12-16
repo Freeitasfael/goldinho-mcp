@@ -2,7 +2,8 @@
 
 Servidor MCP remoto do **Goldinho**, o agente pessoal do Rafael. Permite que o
 Claude (claude.ai / Claude Code) peça imagens, vídeos, narrações e músicas ao
-Goldinho.
+Goldinho — e, desde a v1.3.0, entregue posts prontos do Instagram para o
+Rafael aprovar e o Goldinho publicar ou agendar.
 
 ## Ferramentas
 
@@ -13,6 +14,11 @@ Goldinho.
   cantada pelo StorySong Studio, retorna um id
 - `status_pedido(id)` — recebe o resultado (imagem volta na conversa;
   vídeo/áudio/música retornam link de download válido por 7 dias)
+- `entregar_post(titulo, legenda, conta?, imagens, agendar_para?, texto_alternativo?)`
+  — entrega um post pronto (1–10 imagens por `pedido_id` de imagens já
+  prontas ou por URL pública); retorna um id de post
+- `status_post(id)` — acompanha o post: aguardando aprovação, publicado ou
+  agendado (com o link), bloqueado ou recusado (com o motivo)
 
 Pedidos idênticos em andamento (ou já prontos) retornam o mesmo id — sem
 duplicar geração. `referencia_url` aceita a URL pública de uma imagem/vídeo
@@ -33,6 +39,16 @@ passa — nunca some nem fica "pendente para sempre". Falha definitiva vira
    pedido (`/worker/claim`), gera até 3 assets em paralelo e envia o
    resultado em `/worker/complete` — ou o motivo em `/worker/fail`.
 3. O Claude chama `status_pedido(id)` e recebe o asset ou o estado real.
+
+Posts seguem o mesmo padrão, com uma trava a mais: o Claude chama
+`entregar_post` → o post fica `pendente` (aguardando aprovação) → o Goldinho
+consulta `/worker/posts/pending`, apresenta a prévia ao Rafael e, só com o
+ok dele, publica ou agenda, reportando o resultado em
+`/worker/posts/update` (`processando` → `pronto` com o link, ou
+`bloqueado`/`erro` com o motivo). O Claude acompanha com `status_post(id)`.
+Nada é publicado sem a aprovação do Rafael, e posts idênticos retornam o
+mesmo id. Os posts vivem na mesma tabela da fila (`tipo='post'`), então a
+v1.3.0 não pede SQL novo nem variável nova.
 
 ## Fila persistente (Supabase)
 
