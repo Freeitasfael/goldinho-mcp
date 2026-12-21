@@ -86,7 +86,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 RETENTION_DAYS = 7
 RETENTION_SECS = RETENTION_DAYS * 24 * 3600
 POST_RETENTION_SECS = 90 * 24 * 3600  # published-post records (link) live longer
@@ -697,7 +697,7 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {
             "destino": {"type": "string", "description": "Destino ou tema da busca, ex.: 'Maceió', 'Gramado', 'praias do Nordeste'."},
             "termos_extras": {"type": "string", "description": "Opcional: termos para refinar a busca, ex.: 'drone', 'pôr do sol', 'centro histórico'."},
-            "plataformas": {"type": "array", "items": {"type": "string", "enum": ["tiktok", "instagram"]}, "description": "Plataformas onde buscar. Padrão: as duas.", "default": ["tiktok", "instagram"]},
+            "plataformas": {"type": "array", "items": {"type": "string", "enum": ["tiktok", "instagram", "youtube"]}, "description": "Plataformas onde buscar. Padrão: as três.", "default": ["tiktok", "instagram", "youtube"]},
             "orientacao": {"type": "string", "enum": ["vertical", "horizontal", "qualquer"], "description": "Orientação dos vídeos.", "default": "vertical"},
             "quantidade": {"type": "integer", "description": "Quantos vídeos entregar (1 a 20).", "default": 5, "minimum": 1, "maximum": 20},
             "uso_pessoal": {"type": "boolean", "description": "Obrigatório: deve ser true. Confirma que os vídeos são só para uso pessoal do Rafael (referência/estudo/acervo), nunca para anúncios ou uso comercial."}},
@@ -876,7 +876,7 @@ async def tool_call(name, args, request):
                 "Não registrei a busca: faltou o destino. Passe o destino ou tema "
                 "(ex.: 'Maceió', 'Gramado', 'praias do Nordeste') e chame "
                 "buscar_video_social de novo, com uso_pessoal=true. Opcional: "
-                "termos_extras (ex.: 'drone'), plataformas (tiktok/instagram), "
+                "termos_extras (ex.: 'drone'), plataformas (tiktok/instagram/youtube), "
                 "orientacao ('vertical' é o padrão) e quantidade (padrão 5).")}]
         termos_extras = str(args.get("termos_extras", "") or "").strip()
         plataformas_raw = args.get("plataformas")
@@ -886,10 +886,10 @@ async def tool_call(name, args, request):
         if isinstance(plataformas_raw, list):
             for p in plataformas_raw:
                 p = str(p or "").strip().lower()
-                if p in ("tiktok", "instagram") and p not in plataformas:
+                if p in ("tiktok", "instagram", "youtube") and p not in plataformas:
                     plataformas.append(p)
         if not plataformas:
-            plataformas = ["tiktok", "instagram"]
+            plataformas = ["tiktok", "instagram", "youtube"]
         orientacao = str(args.get("orientacao", "vertical") or "vertical").strip().lower()
         if orientacao not in ("vertical", "horizontal", "qualquer"):
             orientacao = "vertical"
@@ -930,7 +930,7 @@ async def tool_call(name, args, request):
             "storage_path": None, "mime": None,
             "created_at": t, "updated_at": t, "completed_at": None, "expires_at": None,
         })
-        plataformas_txt = " e ".join("TikTok" if p == "tiktok" else "Instagram" for p in plataformas)
+        plataformas_txt = ", ".join({"tiktok": "TikTok", "instagram": "Instagram", "youtube": "YouTube"}[p] for p in plataformas)
         return [{"type": "text", "text": (
             f"Busca registrada. id={rid}. O Goldinho vai procurar vídeos públicos de "
             f"'{destino}' no {plataformas_txt}, baixar os candidatos e analisar quadros "
