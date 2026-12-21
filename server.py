@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Goldinho remote MCP server (Streamable HTTP, stateless) — v1.4.0.
+"""Goldinho remote MCP server (Streamable HTTP, stateless) — v1.5.0.
 
 Lets Claude (claude.ai custom connector / Claude Code) request assets
 (images, videos, narration audio, sung music) from Goldinho, the user's
@@ -33,6 +33,13 @@ Flow:
      /worker/complete-multi with several named files (MP4s + thumbnails)
      plus a resultado dict in params. Claude reads everything through
      status_pedido; files are served at /files/{id}/{nome}.
+  6. Social videos (personal use only): Claude calls buscar_video_social
+     (destino + uso_pessoal=true) -> stored as tipo='video_social'. The
+     worker finds public TikTok/Instagram videos, downloads them, analyzes
+     frames (same drops as stock videos) and completes via
+     /worker/complete-multi. These are third-party videos WITHOUT a
+     commercial license: personal reference/acervo only, never ads.
+     buscar_video_banco stays the only ad-safe route.
 
 Storage:
   - Supabase (Postgres + Storage) when SUPABASE_URL and
@@ -79,7 +86,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 RETENTION_DAYS = 7
 RETENTION_SECS = RETENTION_DAYS * 24 * 3600
 POST_RETENTION_SECS = 90 * 24 * 3600  # published-post records (link) live longer
@@ -501,7 +508,7 @@ async def maybe_expire(row: dict) -> dict:
         return row
     if row and row.get("status") == "pronto" and row.get("expires_at") and now() > row["expires_at"]:
         await STORE.delete_file(row)
-        if row.get("tipo") == "video_banco":
+        if row.get("tipo") in ("video_banco", "video_social"):
             for nome in resultado_file_names(row):
                 await STORE.delete_named_file(f"{row['id']}/{nome}")
         await STORE.update_request(row["id"], {"status": "expirado", "updated_at": now()})
@@ -685,10 +692,22 @@ TOOLS = [
             "required": ["destino"]},
     },
     {
+        "name": "buscar_video_social",
+        "description": "Busca e baixa vídeos PÚBLICOS do TikTok e/ou Instagram de um destino ou tema, para USO PESSOAL do Rafael (referência, estudo, acervo). NÃO é licenciada para anúncios ou uso comercial: são vídeos de terceiros sem licença — para fundo de anúncio use buscar_video_banco (Pexels/Pixabay licenciados). Retorna um id; use status_pedido para receber a lista de vídeos prontos (link de download de cada MP4, plataforma, autor, link original, duração, resolução, miniatura, nota estética e flags de pessoas/texto). Pedidos idênticos retornam o mesmo id. A busca analisa quadros de cada vídeo (descarta pessoas em destaque, texto ou marca d'água na tela, logotipos, vídeos tremidos ou de baixa qualidade) e pode levar 10-25 min. Só aceita pedidos com uso_pessoal=true. " + POLL_GUIDANCE,
+        "inputSchema": {"type": "object", "properties": {
+            "destino": {"type": "string", "description": "Destino ou tema da busca, ex.: 'Maceió', 'Gramado', 'praias do Nordeste'."},
+            "termos_extras": {"type": "string", "description": "Opcional: termos para refinar a busca, ex.: 'drone', 'pôr do sol', 'centro histórico'."},
+            "plataformas": {"type": "array", "items": {"type": "string", "enum": ["tiktok", "instagram"]}, "description": "Plataformas onde buscar. Padrão: as duas.", "default": ["tiktok", "instagram"]},
+            "orientacao": {"type": "string", "enum": ["vertical", "horizontal", "qualquer"], "description": "Orientação dos vídeos.", "default": "vertical"},
+            "quantidade": {"type": "integer", "description": "Quantos vídeos entregar (1 a 20).", "default": 5, "minimum": 1, "maximum": 20},
+            "uso_pessoal": {"type": "boolean", "description": "Obrigatório: deve ser true. Confirma que os vídeos são só para uso pessoal do Rafael (referência/estudo/acervo), nunca para anúncios ou uso comercial."}},
+            "required": ["destino", "uso_pessoal"]},
+    },
+    {
         "name": "status_pedido",
         "description": "Verifica um pedido feito ao Goldinho. Esta chamada espera até ~25s no servidor antes de responder. Estados possíveis: 'pendente' (na fila, com posição — chame de novo), 'processando' (gerando agora — chame de novo), 'bloqueado' (estacionado com o motivo; volta sozinho quando destravar — avise o usuário, não peça de novo), 'pronto' (imagem retornada aqui; vídeo/áudio/música retornam o link de download), 'erro' (falhou de vez, com o motivo; pode pedir de novo), 'expirado' (resultado passou da validade de 7 dias; peça de novo). Não desista na primeira resposta pendente.",
         "inputSchema": {"type": "object", "properties": {
-            "id": {"type": "string", "description": "Id retornado por pedir_imagem/pedir_video/pedir_audio/pedir_musica/buscar_video_banco."}},
+            "id": {"type": "string", "description": "Id retornado por pedir_imagem/pedir_video/pedir_audio/pedir_musica/buscar_video_banco/buscar_video_social."}},
             "required": ["id"]},
     },
     {
@@ -845,6 +864,82 @@ async def tool_call(name, args, request):
             f"15 min. Agora chame status_pedido com id={rid} e continue chamando, na mesma "
             f"resposta, até ficar pronto. Cada chamada de status_pedido espera até ~25s no "
             f"servidor. Não encerre sua resposta só com 'pendente'.{ajuste}")}]
+    if name == "buscar_video_social":
+        if args.get("uso_pessoal") is not True:
+            return [{"type": "text", "text": (
+                "Não registrei: buscar_video_social é só para uso pessoal "
+                "(uso_pessoal=true). Para fundo de anúncio, use buscar_video_banco, "
+                "que entrega vídeos licenciados do Pexels/Pixabay.")}]
+        destino = str(args.get("destino", "") or "").strip()
+        if not destino:
+            return [{"type": "text", "text": (
+                "Não registrei a busca: faltou o destino. Passe o destino ou tema "
+                "(ex.: 'Maceió', 'Gramado', 'praias do Nordeste') e chame "
+                "buscar_video_social de novo, com uso_pessoal=true. Opcional: "
+                "termos_extras (ex.: 'drone'), plataformas (tiktok/instagram), "
+                "orientacao ('vertical' é o padrão) e quantidade (padrão 5).")}]
+        termos_extras = str(args.get("termos_extras", "") or "").strip()
+        plataformas_raw = args.get("plataformas")
+        if isinstance(plataformas_raw, str):
+            plataformas_raw = [p.strip() for p in plataformas_raw.split(",")]
+        plataformas: list[str] = []
+        if isinstance(plataformas_raw, list):
+            for p in plataformas_raw:
+                p = str(p or "").strip().lower()
+                if p in ("tiktok", "instagram") and p not in plataformas:
+                    plataformas.append(p)
+        if not plataformas:
+            plataformas = ["tiktok", "instagram"]
+        orientacao = str(args.get("orientacao", "vertical") or "vertical").strip().lower()
+        if orientacao not in ("vertical", "horizontal", "qualquer"):
+            orientacao = "vertical"
+        try:
+            quantidade = int(args.get("quantidade", 5))
+        except (TypeError, ValueError):
+            quantidade = 5
+        quantidade_original = quantidade
+        quantidade = max(1, min(20, quantidade))
+        ajuste = ""
+        if quantidade != quantidade_original:
+            ajuste = f" Ajustei a quantidade de {quantidade_original} para {quantidade} (o limite é de 1 a 20 vídeos por busca)."
+        params = {
+            "destino": destino, "termos_extras": termos_extras,
+            "plataformas": plataformas, "orientacao": orientacao,
+            "quantidade": quantidade, "uso_pessoal": True,
+        }
+        h = request_hash("video_social", destino, "", "", params)
+        existing = await STORE.find_by_hash(h)
+        if existing:
+            existing = await maybe_expire(existing)
+            if existing["status"] != "expirado":
+                rid = existing["id"]
+                if existing["status"] == "pronto":
+                    return [{"type": "text", "text": (
+                        f"Já existe um resultado idêntico pronto (id={rid}). "
+                        f"Chame status_pedido com id={rid} para receber os vídeos.{ajuste}")}]
+                return [{"type": "text", "text": (
+                    f"Busca idêntica já está na fila (id={rid}, estado: {existing['status']}). "
+                    f"Não criei uma duplicada. Chame status_pedido com id={rid} e continue "
+                    f"chamando, na mesma resposta, até ficar pronto.{ajuste}")}]
+        rid = uuid.uuid4().hex[:12]
+        t = now()
+        await STORE.create_request({
+            "id": rid, "tipo": "video_social", "descricao": destino, "formato": "",
+            "referencia_url": "", "params": params, "hash": h,
+            "status": "pendente", "motivo": None, "tentativas": 0,
+            "storage_path": None, "mime": None,
+            "created_at": t, "updated_at": t, "completed_at": None, "expires_at": None,
+        })
+        plataformas_txt = " e ".join("TikTok" if p == "tiktok" else "Instagram" for p in plataformas)
+        return [{"type": "text", "text": (
+            f"Busca registrada. id={rid}. O Goldinho vai procurar vídeos públicos de "
+            f"'{destino}' no {plataformas_txt}, baixar os candidatos e analisar quadros "
+            f"de cada vídeo (descartando pessoas em destaque, texto/marca d'água, "
+            f"logotipos e vídeos tremidos). Isso leva de 10 a 25 min. Lembrete: são "
+            f"vídeos de terceiros, só para uso pessoal do Rafael — não usar em "
+            f"anúncios. Agora chame status_pedido com id={rid} e continue chamando, "
+            f"na mesma resposta, até ficar pronto. Cada chamada de status_pedido espera "
+            f"até ~25s no servidor. Não encerre sua resposta só com 'pendente'.{ajuste}")}]
     if name == "status_pedido":
         rid = str(args.get("id", ""))
         row = None
@@ -922,6 +1017,61 @@ async def tool_call(name, args, request):
                                         "mimeType": "image/jpeg"})
                         thumbs += 1
                 return content
+            if row.get("tipo") == "video_social":
+                resultado = (row.get("params") or {}).get("resultado") or {}
+                videos = resultado.get("videos")
+                if not isinstance(videos, list):
+                    return [{"type": "text", "text": (
+                        f"Pedido {rid} consta pronto, mas o resultado da busca está ausente "
+                        f"ou corrompido. Faça um novo pedido com buscar_video_social e avise "
+                        f"o usuário.")}]
+                destino = (row.get("params") or {}).get("destino") or row.get("descricao") or ""
+                base = base_url(request)
+                linhas = [
+                    f"Busca pronta (pedido {rid}): {len(videos)} vídeo(s) entregue(s) "
+                    f"para '{destino}'. Links de download válidos por {RETENTION_DAYS} dias.",
+                    "Uso pessoal — vídeos de terceiros sem licença comercial; não usar em anúncios.",
+                ]
+                for i, v in enumerate(videos, 1):
+                    if not isinstance(v, dict):
+                        continue
+                    arquivo = sanitize_named_file_name(str(v.get("arquivo", "") or ""))
+                    miniatura = sanitize_named_file_name(str(v.get("miniatura", "") or ""))
+                    largura = v.get("largura") or "?"
+                    altura = v.get("altura") or "?"
+                    fps = v.get("fps")
+                    fps_txt = f"{fps:g}" if isinstance(fps, (int, float)) else (str(fps) if fps else "?")
+                    nota = v.get("nota_estetica")
+                    nota_txt = f"{nota}/10" if nota is not None else "sem nota"
+                    if v.get("nota_motivo"):
+                        nota_txt += f" — {v['nota_motivo']}"
+                    autor = str(v.get("autor", "") or "")
+                    if autor and not autor.startswith("@"):
+                        autor = "@" + autor
+                    linhas.append(
+                        f"\nVídeo {i}: {base}/files/{rid}/{arquivo}\n"
+                        f"  plataforma: {v.get('plataforma', '?')} (id original: {v.get('id_original', '?')})\n"
+                        f"  autor: {autor}\n"
+                        f"  link original: {v.get('pagina_url', '')}\n"
+                        f"  duração: {v.get('duracao_s', '?')}s | resolução: {largura}x{altura} | "
+                        f"orientação: {v.get('orientacao', '?')} | fps: {fps_txt}\n"
+                        f"  miniatura: {base}/files/{rid}/{miniatura}\n"
+                        f"  nota estética: {nota_txt}\n"
+                        f"  tem_pessoas: {v.get('tem_pessoas', '?')} | tem_texto: {v.get('tem_texto', '?')}"
+                    )
+                content = [{"type": "text", "text": "\n".join(linhas)}]
+                thumbs = 0
+                for v in videos:
+                    if thumbs >= 10 or not isinstance(v, dict) or not v.get("miniatura"):
+                        continue
+                    nome_thumb = sanitize_named_file_name(str(v["miniatura"]))
+                    data_thumb = await STORE.load_named_file(f"{rid}/{nome_thumb}")
+                    if data_thumb:
+                        content.append({"type": "image",
+                                        "data": base64.b64encode(data_thumb).decode(),
+                                        "mimeType": "image/jpeg"})
+                        thumbs += 1
+                return content
             data = await STORE.load_file(row)
             if data is None:
                 return [{"type": "text", "text": (
@@ -959,6 +1109,13 @@ async def tool_call(name, args, request):
             return [{"type": "text", "text": (
                 f"Pedido {rid} {estado}, há {elapsed} no total (o normal é 5-15 min: busca "
                 f"nos bancos Pexels/Pixabay + análise de quadros de cada vídeo).{worker_note} "
+                f"Chame status_pedido de novo agora, com o mesmo id, e continue até ficar "
+                f"pronto. Não encerre sua resposta ainda.")}]
+        if row.get("tipo") == "video_social":
+            estado = "buscando nas plataformas e analisando os vídeos agora" if status == "processando" else f"na fila (posição {pos})"
+            return [{"type": "text", "text": (
+                f"Pedido {rid} {estado}, há {elapsed} no total (o normal é 10-25 min: busca "
+                f"nas plataformas + análise de quadros de cada vídeo).{worker_note} "
                 f"Chame status_pedido de novo agora, com o mesmo id, e continue até ficar "
                 f"pronto. Não encerre sua resposta ainda.")}]
         estado = "sendo gerado agora" if status == "processando" else f"na fila (posição {pos})"
@@ -1092,6 +1249,12 @@ async def mcp_endpoint(request: Request):
                 "gratuita, nunca redes sociais), analisa os quadros e retorna um id — acompanhe com "
                 "status_pedido até ficar pronto (5-15 min) e entregue ao usuário os links de download, "
                 "com fonte, autor e licença de cada vídeo. "
+                "Para vídeos públicos do TikTok/Instagram destinados a USO PESSOAL do Rafael "
+                "(referência, estudo, acervo — nunca anúncios), use buscar_video_social com o "
+                "destino/tema e uso_pessoal=true: ela retorna um id e o resultado sai pelo "
+                "status_pedido (10-25 min), com o aviso de uso pessoal. Vídeo de rede social "
+                "não tem licença comercial; para qualquer fundo de anúncio, a rota é sempre "
+                "buscar_video_banco. "
                 "Para entregar um post pronto do Instagram do Rafael: gere as imagens com pedir_imagem, "
                 "confirme cada uma pronta com status_pedido e chame entregar_post com título, legenda completa, "
                 "os ids das imagens na ordem dos slides e agendar_para opcional (ISO 8601 com fuso). O post "
