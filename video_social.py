@@ -51,7 +51,7 @@ from video_banco import (  # noqa: E402
 DURACAO_MIN_S = 3
 DURACAO_MAX_S = 240  # vídeos sociais costumam ser mais longos; a nota decide
 MAX_DOWNLOADS = 20
-TIMEOUT_DOWNLOAD_S = 120
+TIMEOUT_DOWNLOAD_S = 600  # YouTube 4K demora; 120s cortava no meio do merge
 YTDLP_DIR = os.path.expanduser("~/workspace/tools/yt-dlp")
 
 
@@ -241,7 +241,7 @@ def baixar_video(url: str, base: str) -> tuple[str, dict]:
     cmd += [
         "--no-playlist", "--no-warnings", "--no-progress",
         "--socket-timeout", "60", "--retries", "3",
-        "-f", "bv*[height<=1920]+ba/b[height<=1920]",
+        "-f", "bv*[height<=1920][vcodec^=avc1]+ba/bv*[height<=1920]+ba/b[height<=1920]",
         "--merge-output-format", "mp4",
         "--write-info-json",
         "-o", base + ".%(ext)s",
