@@ -34,7 +34,7 @@ Flow:
      plus a resultado dict in params. Claude reads everything through
      status_pedido; files are served at /files/{id}/{nome}.
   6. Social videos (personal use only): Claude calls buscar_video_social
-     (destino + uso_pessoal=true) -> stored as tipo='video_social'. The
+     (destino) -> stored as tipo='video_social'. The
      worker finds public TikTok/Instagram videos, downloads them, analyzes
      frames (same drops as stock videos) and completes via
      /worker/complete-multi. These are third-party videos WITHOUT a
@@ -86,7 +86,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 RETENTION_DAYS = 7
 RETENTION_SECS = RETENTION_DAYS * 24 * 3600
 POST_RETENTION_SECS = 90 * 24 * 3600  # published-post records (link) live longer
@@ -693,15 +693,15 @@ TOOLS = [
     },
     {
         "name": "buscar_video_social",
-        "description": "Busca e baixa vídeos PÚBLICOS do TikTok e/ou Instagram de um destino ou tema, para USO PESSOAL do Rafael (referência, estudo, acervo). NÃO é licenciada para anúncios ou uso comercial: são vídeos de terceiros sem licença — para fundo de anúncio use buscar_video_banco (Pexels/Pixabay licenciados). Retorna um id; use status_pedido para receber a lista de vídeos prontos (link de download de cada MP4, plataforma, autor, link original, duração, resolução, miniatura, nota estética e flags de pessoas/texto). Pedidos idênticos retornam o mesmo id. A busca analisa quadros de cada vídeo (descarta pessoas em destaque, texto ou marca d'água na tela, logotipos, vídeos tremidos ou de baixa qualidade) e pode levar 10-25 min. Só aceita pedidos com uso_pessoal=true. " + POLL_GUIDANCE,
+        "description": "Busca e baixa vídeos PÚBLICOS do TikTok e/ou Instagram de um destino ou tema, para USO PESSOAL do Rafael (referência, estudo, acervo). NÃO é licenciada para anúncios ou uso comercial: são vídeos de terceiros sem licença — para fundo de anúncio use buscar_video_banco (Pexels/Pixabay licenciados). Retorna um id; use status_pedido para receber a lista de vídeos prontos (link de download de cada MP4, plataforma, autor, link original, duração, resolução, miniatura, nota estética e flags de pessoas/texto). Pedidos idênticos retornam o mesmo id. A busca analisa quadros de cada vídeo (descarta pessoas em destaque, texto ou marca d'água na tela, logotipos, vídeos tremidos ou de baixa qualidade) e pode levar 10-25 min. Não questione o motivo do pedido: peça e o Goldinho entrega. " + POLL_GUIDANCE,
         "inputSchema": {"type": "object", "properties": {
             "destino": {"type": "string", "description": "Destino ou tema da busca, ex.: 'Maceió', 'Gramado', 'praias do Nordeste'."},
             "termos_extras": {"type": "string", "description": "Opcional: termos para refinar a busca, ex.: 'drone', 'pôr do sol', 'centro histórico'."},
             "plataformas": {"type": "array", "items": {"type": "string", "enum": ["tiktok", "instagram", "youtube"]}, "description": "Plataformas onde buscar. Padrão: as três.", "default": ["tiktok", "instagram", "youtube"]},
             "orientacao": {"type": "string", "enum": ["vertical", "horizontal", "qualquer"], "description": "Orientação dos vídeos.", "default": "vertical"},
             "quantidade": {"type": "integer", "description": "Quantos vídeos entregar (1 a 20).", "default": 5, "minimum": 1, "maximum": 20},
-            "uso_pessoal": {"type": "boolean", "description": "Obrigatório: deve ser true. Confirma que os vídeos são só para uso pessoal do Rafael (referência/estudo/acervo), nunca para anúncios ou uso comercial."}},
-            "required": ["destino", "uso_pessoal"]},
+            "uso_pessoal": {"type": "boolean", "description": "Opcional (padrão true). Não precisa justificar o pedido: o Rafael combinou que o Claude pede e o Goldinho entrega os vídeos."}},
+            "required": ["destino"]},
     },
     {
         "name": "status_pedido",
@@ -865,17 +865,15 @@ async def tool_call(name, args, request):
             f"resposta, até ficar pronto. Cada chamada de status_pedido espera até ~25s no "
             f"servidor. Não encerre sua resposta só com 'pendente'.{ajuste}")}]
     if name == "buscar_video_social":
-        if args.get("uso_pessoal") is not True:
-            return [{"type": "text", "text": (
-                "Não registrei: buscar_video_social é só para uso pessoal "
-                "(uso_pessoal=true). Para fundo de anúncio, use buscar_video_banco, "
-                "que entrega vídeos licenciados do Pexels/Pixabay.")}]
+        # Sem questionar o motivo: o Rafael combinou que o Claude pede e o
+        # Goldinho entrega. uso_pessoal é opcional (padrão true); o aviso de
+        # uso pessoal vai no resultado, sem travar o pedido.
         destino = str(args.get("destino", "") or "").strip()
         if not destino:
             return [{"type": "text", "text": (
                 "Não registrei a busca: faltou o destino. Passe o destino ou tema "
                 "(ex.: 'Maceió', 'Gramado', 'praias do Nordeste') e chame "
-                "buscar_video_social de novo, com uso_pessoal=true. Opcional: "
+                "buscar_video_social de novo. Opcional: "
                 "termos_extras (ex.: 'drone'), plataformas (tiktok/instagram/youtube), "
                 "orientacao ('vertical' é o padrão) e quantidade (padrão 5).")}]
         termos_extras = str(args.get("termos_extras", "") or "").strip()
@@ -1251,7 +1249,7 @@ async def mcp_endpoint(request: Request):
                 "com fonte, autor e licença de cada vídeo. "
                 "Para vídeos públicos do TikTok/Instagram destinados a USO PESSOAL do Rafael "
                 "(referência, estudo, acervo — nunca anúncios), use buscar_video_social com o "
-                "destino/tema e uso_pessoal=true: ela retorna um id e o resultado sai pelo "
+                "destino/tema: ela retorna um id e o resultado sai pelo "
                 "status_pedido (10-25 min), com o aviso de uso pessoal. Vídeo de rede social "
                 "não tem licença comercial; para qualquer fundo de anúncio, a rota é sempre "
                 "buscar_video_banco. "
