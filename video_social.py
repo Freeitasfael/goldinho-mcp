@@ -49,7 +49,7 @@ from video_banco import (  # noqa: E402
 )
 
 DURACAO_MIN_S = 3
-DURACAO_MAX_S = 90
+DURACAO_MAX_S = 240  # vídeos sociais costumam ser mais longos; a nota decide
 MAX_DOWNLOADS = 20
 TIMEOUT_DOWNLOAD_S = 120
 YTDLP_DIR = os.path.expanduser("~/workspace/tools/yt-dlp")
