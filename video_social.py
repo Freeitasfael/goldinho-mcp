@@ -202,12 +202,16 @@ def baixar_video(url: str, base: str) -> tuple[str, dict]:
     cmd, env = comando_ytdlp()
     cmd += [
         "--no-playlist", "--no-warnings", "--no-progress",
+        "--socket-timeout", "60", "--retries", "3",
         "-f", "bv*[height<=1920]+ba/b[height<=1920]",
         "--merge-output-format", "mp4",
         "--write-info-json",
         "-o", base + ".%(ext)s",
         url,
     ]
+    proxy = env.get("https_proxy") or env.get("HTTPS_PROXY") or env.get("http_proxy")
+    if proxy:
+        cmd[-1:-1] = ["--proxy", proxy]  # antes da URL (último item)
     proc = subprocess.run(cmd, capture_output=True, text=True,
                           timeout=TIMEOUT_DOWNLOAD_S, env=env)
     info = {}
@@ -352,6 +356,90 @@ def cmd_buscar(args) -> int:
     return 0
 
 
+def _candidato_de_url(url: str, plataforma_hint: str = "", autor_hint: str = "") -> dict | None:
+    url = url.strip()
+    if not url.lower().startswith(("http://", "https://")):
+        return None
+    plataforma = plataforma_hint.strip().lower()
+    if plataforma not in ("tiktok", "instagram"):
+        plataforma = "tiktok" if "tiktok.com" in url else (
+            "instagram" if "instagram.com" in url else "")
+    if not plataforma:
+        return None
+    m = re.search(r"/video/(\d+)", url) if plataforma == "tiktok" else re.search(
+        r"/(?:reel|p|tv)/([A-Za-z0-9_-]+)", url)
+    autor = autor_hint.strip().lstrip("@")
+    if plataforma == "tiktok" and not autor:
+        ma = re.search(r"tiktok\.com/@([^/?#]+)", url)
+        autor = ma.group(1) if ma else ""
+    return {
+        "plataforma": plataforma,
+        "id_original": m.group(1) if m else re.sub(r"[^A-Za-z0-9]+", "-", url)[-40:],
+        "pagina_url": url, "autor": autor,
+    }
+
+
+def cmd_baixar(args) -> int:
+    """Baixa URLs diretas já descobertas (ex.: pelo navegador do worker)."""
+    registro = carregar_registro(args.registro)
+    ja_baixados = set(registro.get(normalizar_destino(args.destino), []))
+    candidatos: list[dict] = []
+    avisos: list[str] = []
+    with open(args.urls, encoding="utf-8") as fh:
+        for linha in fh:
+            linha = linha.strip()
+            if not linha or linha.startswith("#"):
+                continue
+            partes = [p.strip() for p in linha.split("|")]
+            url = partes[0]
+            hint_p = partes[1] if len(partes) > 1 else ""
+            hint_a = partes[2] if len(partes) > 2 else ""
+            c = _candidato_de_url(url, hint_p, hint_a)
+            if c:
+                candidatos.append(c)
+            else:
+                avisos.append(f"URL ignorada (fora de tiktok/instagram): {url[:80]}")
+    if not candidatos:
+        print("SEM_CANDIDATOS: nenhuma URL válida no arquivo.", file=sys.stderr)
+        print(json.dumps({"erro": "SEM_CANDIDATOS", "destino": args.destino,
+                          "avisos": avisos}, ensure_ascii=False))
+        return 5
+    novos = [c for c in candidatos
+             if f"{c['plataforma']}:{c['id_original']}" not in ja_baixados]
+    if len(novos) < len(candidatos):
+        avisos.append(f"{len(candidatos) - len(novos)} URL(s) já baixada(s) "
+                      f"para este destino (registro de dedupe)")
+    limite = min(MAX_DOWNLOADS, max(1, args.quantidade * 3))
+    selecionados = novos[:limite]
+    pasta = os.path.join(args.saida, "candidatos")
+    os.makedirs(pasta, exist_ok=True)
+    processados = [processar_candidato(c, pasta, orientacao=args.orientacao)
+                   for c in selecionados]
+    saida_json = os.path.join(args.saida, "candidatos.json")
+    with open(saida_json, "w", encoding="utf-8") as fh:
+        json.dump({
+            "destino": args.destino, "termos_extras": args.termos,
+            "plataformas": sorted({c["plataforma"] for c in candidatos}),
+            "orientacao": args.orientacao, "quantidade": args.quantidade,
+            "uso_pessoal": True, "origem": "urls_diretas",
+            "candidatos": processados,
+        }, fh, ensure_ascii=False, indent=2)
+    baixados = sum(1 for c in processados if c.get("mp4"))
+    resumo = {
+        "destino": args.destino, "urls_recebidas": len(candidatos),
+        "candidatos_novos": len(novos), "candidatos_baixados": baixados,
+        "candidatos_ok": sum(1 for c in processados if c.get("status") == "ok"),
+        "arquivo_candidatos": saida_json, "avisos": avisos,
+    }
+    if baixados == 0:
+        print("DOWNLOADS_FALHARAM: URLs existiam, mas nenhum download concluiu.",
+              file=sys.stderr)
+        print(json.dumps({"erro": "DOWNLOADS_FALHARAM", **resumo}, ensure_ascii=False))
+        return 6
+    print(json.dumps(resumo, ensure_ascii=False))
+    return 0
+
+
 def cmd_registrar(args) -> int:
     registro = carregar_registro(args.registro)
     ids = [i.strip() for i in (args.ids or "").split(",") if i.strip()]
@@ -375,6 +463,16 @@ def main():
     b.add_argument("--quantidade", type=int, default=5)
     b.add_argument("--saida", required=True)
     b.add_argument("--registro", required=True)
+    bx = sub.add_parser("baixar")
+    bx.add_argument("--urls", required=True,
+                    help="arquivo com uma URL por linha (url ou url|plataforma|autor)")
+    bx.add_argument("--destino", required=True)
+    bx.add_argument("--termos", default="")
+    bx.add_argument("--orientacao", default="vertical",
+                    choices=["vertical", "horizontal", "qualquer"])
+    bx.add_argument("--quantidade", type=int, default=5)
+    bx.add_argument("--saida", required=True)
+    bx.add_argument("--registro", required=True)
     r = sub.add_parser("registrar")
     r.add_argument("--registro", required=True)
     r.add_argument("--destino", required=True)
@@ -382,6 +480,8 @@ def main():
     args = p.parse_args()
     if args.cmd == "buscar":
         return cmd_buscar(args)
+    if args.cmd == "baixar":
+        return cmd_baixar(args)
     return cmd_registrar(args)
 
 
