@@ -6,6 +6,8 @@ Usage:
     python3 worker.py pending
   ... python3 worker.py claim <id>
   ... python3 worker.py complete <id> <file>
+  ... python3 worker.py complete-multi <id> <manifest.json>
+      manifest: {"arquivos":[{"nome","mime","caminho"}], "resultado":{...}}
   ... python3 worker.py fail <id> "<motivo>" [--bloqueado]
   ... python3 worker.py import <arquivo.json>   # {"requests":[...]} ou {"pending":[...]}
   ... python3 worker.py posts-pending
@@ -56,6 +58,21 @@ def main():
         with open(path, "rb") as fh:
             payload = {"id": rid, "mime": mime, "data_base64": base64.b64encode(fh.read()).decode()}
         print(json.dumps(call("/worker/complete", payload)))
+    elif cmd == "complete-multi":
+        rid, manifest_path = sys.argv[2], sys.argv[3]
+        with open(manifest_path, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        arquivos = []
+        for item in manifest.get("arquivos") or []:
+            caminho = item["caminho"]
+            mime = item.get("mime") or mimetypes.guess_type(caminho)[0] or "application/octet-stream"
+            with open(caminho, "rb") as fh:
+                arquivos.append({
+                    "nome": item["nome"], "mime": mime,
+                    "data_base64": base64.b64encode(fh.read()).decode(),
+                })
+        payload = {"id": rid, "arquivos": arquivos, "resultado": manifest.get("resultado") or {}}
+        print(json.dumps(call("/worker/complete-multi", payload), ensure_ascii=False))
     elif cmd == "fail":
         rid, motivo = sys.argv[2], sys.argv[3]
         bloqueado = "--bloqueado" in sys.argv[4:]
@@ -87,7 +104,7 @@ def main():
             payload["motivo"] = " ".join(motivo_parts)
         print(json.dumps(call("/worker/posts/update", payload), ensure_ascii=False))
     else:
-        sys.exit("uso: worker.py pending | claim <id> | complete <id> <arquivo> | fail <id> <motivo> [--bloqueado] | import <arquivo.json> | posts-pending | post-update <id> <status> [motivo] [--link URL] [--resultado TXT]")
+        sys.exit("uso: worker.py pending | claim <id> | complete <id> <arquivo> | complete-multi <id> <manifest.json> | fail <id> <motivo> [--bloqueado] | import <arquivo.json> | posts-pending | post-update <id> <status> [motivo] [--link URL] [--resultado TXT]")
 
 
 if __name__ == "__main__":
