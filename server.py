@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Goldinho remote MCP server (Streamable HTTP, stateless) — v1.3.0.
+"""Goldinho remote MCP server (Streamable HTTP, stateless) — v1.4.0.
 
 Lets Claude (claude.ai custom connector / Claude Code) request assets
 (images, videos, narration audio, sung music) from Goldinho, the user's
@@ -25,6 +25,14 @@ Flow:
      /worker/posts/update (processando/pronto with link/bloqueado/erro).
      Claude follows with status_post. Nothing publishes without
      Rafael's approval. Identical posts return the existing id.
+  5. Stock videos: Claude calls buscar_video_banco (destino + filtros) ->
+     stored as tipo='video_banco' in the same table. The worker searches
+     Pexels/Pixabay (free commercial licenses only, never social networks),
+     analyzes frames (drops prominent people, on-screen text/watermarks,
+     shaky/low-quality clips), and completes via POST
+     /worker/complete-multi with several named files (MP4s + thumbnails)
+     plus a resultado dict in params. Claude reads everything through
+     status_pedido; files are served at /files/{id}/{nome}.
 
 Storage:
   - Supabase (Postgres + Storage) when SUPABASE_URL and
@@ -71,7 +79,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 RETENTION_DAYS = 7
 RETENTION_SECS = RETENTION_DAYS * 24 * 3600
 POST_RETENTION_SECS = 90 * 24 * 3600  # published-post records (link) live longer
@@ -106,6 +114,46 @@ def request_hash(tipo: str, descricao: str, formato: str, referencia_url: str, p
 
 def now() -> float:
     return time.time()
+
+
+def sanitize_named_file_name(nome: str) -> str:
+    """Keep only [A-Za-z0-9._-]; never allow path traversal."""
+    nome = os.path.basename(str(nome or "").strip())
+    nome = re.sub(r"[^A-Za-z0-9._-]", "_", nome)
+    nome = nome.replace("..", "_")
+    return nome.strip("._") or "arquivo"
+
+
+def resultado_file_names(row: dict) -> list[str]:
+    """Named files of a multi-file result (video_banco), from params.resultado."""
+    resultado = (row.get("params") or {}).get("resultado") or {}
+    names: list[str] = []
+    for item in resultado.get("arquivos") or []:
+        nome = item.get("nome") if isinstance(item, dict) else item
+        if nome:
+            names.append(sanitize_named_file_name(str(nome)))
+    if not names:
+        for video in resultado.get("videos") or []:
+            if not isinstance(video, dict):
+                continue
+            for campo in ("arquivo", "miniatura"):
+                if video.get(campo):
+                    names.append(sanitize_named_file_name(str(video[campo])))
+    return list(dict.fromkeys(names))
+
+
+def resultado_file_mimes(row: dict) -> dict[str, str]:
+    resultado = (row.get("params") or {}).get("resultado") or {}
+    mimes: dict[str, str] = {}
+    for item in resultado.get("arquivos") or []:
+        if isinstance(item, dict) and item.get("nome") and item.get("mime"):
+            mimes[sanitize_named_file_name(str(item["nome"]))] = str(item["mime"])
+    return mimes
+
+
+EXT_MIME = {".mp4": "video/mp4", ".mov": "video/quicktime", ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
+            ".mp3": "audio/mpeg", ".wav": "audio/wav"}
 
 
 # ----------------------------------------------------------------- Stores ----
@@ -254,6 +302,29 @@ class SqliteStore:
             except OSError:
                 pass
 
+    async def save_named_file(self, rid: str, nome: str, data: bytes, mime: str) -> str:
+        nome = sanitize_named_file_name(nome)
+        folder = os.path.join(FILES_DIR, rid)
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, nome), "wb") as fh:
+            fh.write(data)
+        return f"{rid}/{nome}"
+
+    async def load_named_file(self, path: str) -> bytes | None:
+        full = os.path.join(FILES_DIR, path)
+        if not os.path.isfile(full):
+            return None
+        with open(full, "rb") as fh:
+            return fh.read()
+
+    async def delete_named_file(self, path: str):
+        full = os.path.join(FILES_DIR, path)
+        if os.path.isfile(full):
+            try:
+                os.remove(full)
+            except OSError:
+                pass
+
     async def create_client(self, client_id: str, client_secret: str, uris: list):
         with self._db() as conn:
             conn.execute("INSERT INTO clients VALUES (?,?,?)", (client_id, client_secret, json.dumps(uris)))
@@ -380,6 +451,26 @@ class SupabaseStore:
         except httpx.HTTPError:
             pass
 
+    async def save_named_file(self, rid: str, nome: str, data: bytes, mime: str) -> str:
+        nome = sanitize_named_file_name(nome)
+        path = f"{rid}/{nome}"
+        await self._req("POST", f"/storage/v1/object/{self.BUCKET}/{path}", content=data,
+                        headers={**self.headers, "Content-Type": mime, "x-upsert": "true"})
+        return path
+
+    async def load_named_file(self, path: str) -> bytes | None:
+        try:
+            resp = await self._req("GET", f"/storage/v1/object/{self.BUCKET}/{path}")
+            return resp.content
+        except httpx.HTTPStatusError:
+            return None
+
+    async def delete_named_file(self, path: str):
+        try:
+            await self._req("DELETE", f"/storage/v1/object/{self.BUCKET}/{path}")
+        except httpx.HTTPError:
+            pass
+
     async def create_client(self, client_id: str, client_secret: str, uris: list):
         await self._req("POST", "/rest/v1/goldinho_clients",
                         json={"client_id": client_id, "client_secret": client_secret, "redirect_uris": uris},
@@ -410,6 +501,9 @@ async def maybe_expire(row: dict) -> dict:
         return row
     if row and row.get("status") == "pronto" and row.get("expires_at") and now() > row["expires_at"]:
         await STORE.delete_file(row)
+        if row.get("tipo") == "video_banco":
+            for nome in resultado_file_names(row):
+                await STORE.delete_named_file(f"{row['id']}/{nome}")
         await STORE.update_request(row["id"], {"status": "expirado", "updated_at": now()})
         row = {**row, "status": "expirado"}
     return row
@@ -578,10 +672,23 @@ TOOLS = [
             "required": ["descricao"]},
     },
     {
+        "name": "buscar_video_banco",
+        "description": "Busca e baixa vídeos REAIS de um destino de viagem em bancos com licença de uso comercial gratuita (Pexels e Pixabay), para fundo de anúncios de pacotes. Nunca usa Instagram, TikTok, YouTube ou outras redes sociais. Retorna um id; use status_pedido para receber a lista de vídeos prontos (link de download de cada MP4, fonte, autor, licença, duração, resolução, miniatura, nota estética e flags de pessoas/texto). Pedidos idênticos retornam o mesmo id. A busca analisa quadros de cada vídeo (descarta pessoas em destaque, texto ou marca d'água na tela, logotipos, vídeos tremidos ou de baixa qualidade) e pode levar 5-15 min. " + POLL_GUIDANCE,
+        "inputSchema": {"type": "object", "properties": {
+            "destino": {"type": "string", "description": "Destino de viagem, ex.: 'Maceió', 'Lisboa', 'Gramado'."},
+            "termos_extras": {"type": "string", "description": "Opcional: termos para refinar a busca, ex.: 'praia drone', 'pôr do sol', 'centro histórico'."},
+            "orientacao": {"type": "string", "enum": ["vertical", "horizontal", "qualquer"], "description": "Orientação dos vídeos. 'vertical' é o ideal para anúncios em formato Stories/Reels.", "default": "vertical"},
+            "quantidade": {"type": "integer", "description": "Quantos vídeos entregar (1 a 30).", "default": 10, "minimum": 1, "maximum": 30},
+            "duracao_min_s": {"type": "integer", "description": "Duração mínima de cada vídeo, em segundos.", "default": 5},
+            "duracao_max_s": {"type": "integer", "description": "Duração máxima de cada vídeo, em segundos.", "default": 30},
+            "resolucao_min": {"type": "string", "enum": ["1080", "4k"], "description": "Resolução mínima (lado menor): '1080' = Full HD ou mais; '4k' = só vídeos 4K.", "default": "1080"}},
+            "required": ["destino"]},
+    },
+    {
         "name": "status_pedido",
         "description": "Verifica um pedido feito ao Goldinho. Esta chamada espera até ~25s no servidor antes de responder. Estados possíveis: 'pendente' (na fila, com posição — chame de novo), 'processando' (gerando agora — chame de novo), 'bloqueado' (estacionado com o motivo; volta sozinho quando destravar — avise o usuário, não peça de novo), 'pronto' (imagem retornada aqui; vídeo/áudio/música retornam o link de download), 'erro' (falhou de vez, com o motivo; pode pedir de novo), 'expirado' (resultado passou da validade de 7 dias; peça de novo). Não desista na primeira resposta pendente.",
         "inputSchema": {"type": "object", "properties": {
-            "id": {"type": "string", "description": "Id retornado por pedir_imagem/pedir_video/pedir_audio/pedir_musica."}},
+            "id": {"type": "string", "description": "Id retornado por pedir_imagem/pedir_video/pedir_audio/pedir_musica/buscar_video_banco."}},
             "required": ["id"]},
     },
     {
@@ -664,6 +771,80 @@ async def tool_call(name, args, request):
             f"Agora chame status_pedido com id={rid} e continue chamando, na mesma "
             f"resposta, até ficar pronto. Cada chamada de status_pedido espera até "
             f"~25s no servidor. Não encerre sua resposta só com 'pendente'.")}]
+    if name == "buscar_video_banco":
+        destino = str(args.get("destino", "") or "").strip()
+        if not destino:
+            return [{"type": "text", "text": (
+                "Não registrei a busca: faltou o destino. Passe o destino de viagem "
+                "(ex.: 'Maceió', 'Lisboa', 'Gramado') e chame buscar_video_banco de novo. "
+                "Opcional: termos_extras (ex.: 'praia drone'), orientacao ('vertical' é o "
+                "padrão), quantidade (padrão 10), duracao_min_s/duracao_max_s e resolucao_min.")}]
+        termos_extras = str(args.get("termos_extras", "") or "").strip()
+        orientacao = str(args.get("orientacao", "vertical") or "vertical").strip().lower()
+        if orientacao not in ("vertical", "horizontal", "qualquer"):
+            orientacao = "vertical"
+        resolucao_min = str(args.get("resolucao_min", "1080") or "1080").strip().lower()
+        if resolucao_min not in ("1080", "4k"):
+            resolucao_min = "1080"
+        try:
+            quantidade = int(args.get("quantidade", 10))
+        except (TypeError, ValueError):
+            quantidade = 10
+        quantidade_original = quantidade
+        quantidade = max(1, min(30, quantidade))
+        ajuste = ""
+        if quantidade != quantidade_original:
+            ajuste = f" Ajustei a quantidade de {quantidade_original} para {quantidade} (o limite é de 1 a 30 vídeos por busca)."
+        try:
+            duracao_min_s = int(args.get("duracao_min_s", 5))
+        except (TypeError, ValueError):
+            duracao_min_s = 5
+        try:
+            duracao_max_s = int(args.get("duracao_max_s", 30))
+        except (TypeError, ValueError):
+            duracao_max_s = 30
+        if duracao_min_s > duracao_max_s:
+            return [{"type": "text", "text": (
+                f"Não registrei a busca: duracao_min_s ({duracao_min_s}) é maior que "
+                f"duracao_max_s ({duracao_max_s}). Corrija os valores (ex.: mínimo 5, "
+                f"máximo 30) e chame buscar_video_banco de novo.")}]
+        params = {
+            "destino": destino, "termos_extras": termos_extras,
+            "orientacao": orientacao, "quantidade": quantidade,
+            "duracao_min_s": duracao_min_s, "duracao_max_s": duracao_max_s,
+            "resolucao_min": resolucao_min,
+        }
+        h = request_hash("video_banco", destino, "", "", params)
+        existing = await STORE.find_by_hash(h)
+        if existing:
+            existing = await maybe_expire(existing)
+            if existing["status"] != "expirado":
+                rid = existing["id"]
+                if existing["status"] == "pronto":
+                    return [{"type": "text", "text": (
+                        f"Já existe um resultado idêntico pronto (id={rid}). "
+                        f"Chame status_pedido com id={rid} para receber os vídeos.{ajuste}")}]
+                return [{"type": "text", "text": (
+                    f"Busca idêntica já está na fila (id={rid}, estado: {existing['status']}). "
+                    f"Não criei uma duplicada. Chame status_pedido com id={rid} e continue "
+                    f"chamando, na mesma resposta, até ficar pronto.{ajuste}")}]
+        rid = uuid.uuid4().hex[:12]
+        t = now()
+        await STORE.create_request({
+            "id": rid, "tipo": "video_banco", "descricao": destino, "formato": "",
+            "referencia_url": "", "params": params, "hash": h,
+            "status": "pendente", "motivo": None, "tentativas": 0,
+            "storage_path": None, "mime": None,
+            "created_at": t, "updated_at": t, "completed_at": None, "expires_at": None,
+        })
+        return [{"type": "text", "text": (
+            f"Busca registrada. id={rid}. O Goldinho vai buscar vídeos reais de '{destino}' "
+            f"nos bancos Pexels e Pixabay (licença comercial gratuita; nunca redes sociais), "
+            f"analisar quadros de cada vídeo (descartando pessoas em destaque, texto/marca "
+            f"d'água, logotipos e vídeos tremidos) e baixar os melhores. Isso leva de 5 a "
+            f"15 min. Agora chame status_pedido com id={rid} e continue chamando, na mesma "
+            f"resposta, até ficar pronto. Cada chamada de status_pedido espera até ~25s no "
+            f"servidor. Não encerre sua resposta só com 'pendente'.{ajuste}")}]
     if name == "status_pedido":
         rid = str(args.get("id", ""))
         row = None
@@ -687,6 +868,60 @@ async def tool_call(name, args, request):
         elapsed = fmt_elapsed(now() - (row.get("created_at") or now()))
         status = row["status"]
         if status == "pronto":
+            if row.get("tipo") == "video_banco":
+                resultado = (row.get("params") or {}).get("resultado") or {}
+                videos = resultado.get("videos")
+                if not isinstance(videos, list):
+                    return [{"type": "text", "text": (
+                        f"Pedido {rid} consta pronto, mas o resultado da busca está ausente "
+                        f"ou corrompido. Faça um novo pedido com buscar_video_banco e avise "
+                        f"o usuário.")}]
+                destino = (row.get("params") or {}).get("destino") or row.get("descricao") or ""
+                base = base_url(request)
+                linhas = [
+                    f"Busca pronta (pedido {rid}): {len(videos)} vídeo(s) de banco "
+                    f"entregue(s) para o destino '{destino}'. Links de download válidos "
+                    f"por {RETENTION_DAYS} dias. Todos os vídeos são dos bancos Pexels/"
+                    f"Pixabay, com licença de uso comercial gratuita.",
+                ]
+                for i, v in enumerate(videos, 1):
+                    if not isinstance(v, dict):
+                        continue
+                    arquivo = sanitize_named_file_name(str(v.get("arquivo", "") or ""))
+                    miniatura = sanitize_named_file_name(str(v.get("miniatura", "") or ""))
+                    largura = v.get("largura") or "?"
+                    altura = v.get("altura") or "?"
+                    fps = v.get("fps")
+                    fps_txt = f"{fps:g}" if isinstance(fps, (int, float)) else (str(fps) if fps else "?")
+                    nota = v.get("nota_estetica")
+                    nota_txt = f"{nota}/10" if nota is not None else "sem nota"
+                    if v.get("nota_motivo"):
+                        nota_txt += f" — {v['nota_motivo']}"
+                    linhas.append(
+                        f"\nVídeo {i}: {base}/files/{rid}/{arquivo}\n"
+                        f"  fonte: {v.get('fonte', '?')} (id original: {v.get('id_original', '?')})\n"
+                        f"  página do vídeo: {v.get('pagina_url', '')}\n"
+                        f"  autor: {v.get('autor', '')} ({v.get('autor_url', '')})\n"
+                        f"  licença: {v.get('licenca', '')}\n"
+                        f"  duração: {v.get('duracao_s', '?')}s | resolução: {largura}x{altura} | "
+                        f"orientação: {v.get('orientacao', '?')} | fps: {fps_txt}\n"
+                        f"  miniatura: {base}/files/{rid}/{miniatura}\n"
+                        f"  nota estética: {nota_txt}\n"
+                        f"  tem_pessoas: {v.get('tem_pessoas', '?')} | tem_texto: {v.get('tem_texto', '?')}"
+                    )
+                content = [{"type": "text", "text": "\n".join(linhas)}]
+                thumbs = 0
+                for v in videos:
+                    if thumbs >= 10 or not isinstance(v, dict) or not v.get("miniatura"):
+                        continue
+                    nome_thumb = sanitize_named_file_name(str(v["miniatura"]))
+                    data_thumb = await STORE.load_named_file(f"{rid}/{nome_thumb}")
+                    if data_thumb:
+                        content.append({"type": "image",
+                                        "data": base64.b64encode(data_thumb).decode(),
+                                        "mimeType": "image/jpeg"})
+                        thumbs += 1
+                return content
             data = await STORE.load_file(row)
             if data is None:
                 return [{"type": "text", "text": (
@@ -719,6 +954,13 @@ async def tool_call(name, args, request):
         worker_note = ""
         if LAST_WORKER_POLL:
             worker_note = f" Última verificação do atendente: há {fmt_elapsed(now() - LAST_WORKER_POLL)}."
+        if row.get("tipo") == "video_banco":
+            estado = "buscando e analisando os vídeos agora" if status == "processando" else f"na fila (posição {pos})"
+            return [{"type": "text", "text": (
+                f"Pedido {rid} {estado}, há {elapsed} no total (o normal é 5-15 min: busca "
+                f"nos bancos Pexels/Pixabay + análise de quadros de cada vídeo).{worker_note} "
+                f"Chame status_pedido de novo agora, com o mesmo id, e continue até ficar "
+                f"pronto. Não encerre sua resposta ainda.")}]
         estado = "sendo gerado agora" if status == "processando" else f"na fila (posição {pos})"
         return [{"type": "text", "text": (
             f"Pedido {rid} {estado}, há {elapsed} no total (o normal é 3-6 min; lotes grandes, "
@@ -844,6 +1086,12 @@ async def mcp_endpoint(request: Request):
                 "novo — ele volta sozinho quando destravar. Se virar 'erro', pode pedir de novo. Nunca "
                 "encerre sua resposta dizendo apenas que está pendente e nunca peça ao usuário para voltar "
                 "depois: continue consultando até entregar a imagem, o link do vídeo/áudio ou o link do MP3. "
+                "Para vídeos REAIS de destinos de viagem (fundo de anúncios de pacotes), use "
+                "buscar_video_banco com o destino e os filtros (orientacao, quantidade, duracao_min_s/"
+                "duracao_max_s, resolucao_min): ela busca só nos bancos Pexels e Pixabay (licença comercial "
+                "gratuita, nunca redes sociais), analisa os quadros e retorna um id — acompanhe com "
+                "status_pedido até ficar pronto (5-15 min) e entregue ao usuário os links de download, "
+                "com fonte, autor e licença de cada vídeo. "
                 "Para entregar um post pronto do Instagram do Rafael: gere as imagens com pedir_imagem, "
                 "confirme cada uma pronta com status_pedido e chame entregar_post com título, legenda completa, "
                 "os ids das imagens na ordem dos slides e agendar_para opcional (ISO 8601 com fuso). O post "
@@ -920,6 +1168,51 @@ async def worker_complete(request: Request):
         "status": "pronto", "motivo": None, "storage_path": path, "mime": mime,
         "completed_at": t, "expires_at": t + RETENTION_SECS, "updated_at": t})
     return JSONResponse({"ok": True, "id": rid})
+
+
+async def worker_complete_multi(request: Request):
+    """Complete a multi-file result (video_banco): several named files + resultado."""
+    if not worker_authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    body = await request.json()
+    rid = str(body.get("id", ""))
+    row = await STORE.get_request(rid)
+    if not row:
+        return JSONResponse({"error": "request not found"}, status_code=404)
+    arquivos = body.get("arquivos") or []
+    if not isinstance(arquivos, list) or not arquivos:
+        return JSONResponse({"error": "arquivos precisa ser uma lista com ao menos 1 arquivo"}, status_code=400)
+    if len(arquivos) > 70:
+        return JSONResponse({"error": f"arquivos excede o limite de 70 (recebidos {len(arquivos)})"}, status_code=400)
+    resultado = body.get("resultado")
+    if not isinstance(resultado, dict):
+        return JSONResponse({"error": "resultado precisa ser um objeto"}, status_code=400)
+    salvos = []
+    for i, item in enumerate(arquivos, 1):
+        if not isinstance(item, dict) or not item.get("nome") or item.get("data_base64") is None:
+            return JSONResponse({"error": f"arquivo {i} precisa de nome, mime e data_base64"}, status_code=400)
+        try:
+            data = base64.b64decode(item["data_base64"], validate=True)
+        except Exception:
+            return JSONResponse({"error": f"arquivo {i} ({item.get('nome')}): data_base64 inválido"}, status_code=400)
+        if len(data) > 200 * 1024 * 1024:
+            return JSONResponse(
+                {"error": f"arquivo {i} ({item.get('nome')}) excede 200MB decodificado ({len(data)} bytes)"},
+                status_code=400)
+        mime = str(item.get("mime") or "application/octet-stream")
+        nome = sanitize_named_file_name(str(item["nome"]))
+        await STORE.save_named_file(rid, nome, data, mime)
+        salvos.append({"nome": nome, "mime": mime})
+    resultado = dict(resultado)
+    if not resultado.get("arquivos"):
+        resultado["arquivos"] = salvos
+    params = dict(row.get("params") or {})
+    params["resultado"] = resultado
+    t = now()
+    await STORE.update_request(rid, {
+        "status": "pronto", "motivo": None, "params": params,
+        "completed_at": t, "expires_at": t + RETENTION_SECS, "updated_at": t})
+    return JSONResponse({"ok": True, "id": rid, "arquivos": [a["nome"] for a in salvos]})
 
 
 async def worker_fail(request: Request):
@@ -1024,6 +1317,27 @@ async def serve_file(request: Request):
     return Response(data, media_type=row.get("mime") or "application/octet-stream")
 
 
+async def serve_named_file(request: Request):
+    rid = request.path_params["rid"]
+    nome = sanitize_named_file_name(request.path_params["nome"])
+    row = await STORE.get_request(rid)
+    if not row:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    row = await maybe_expire(row)
+    if row["status"] == "expirado":
+        return JSONResponse({"error": "expired"}, status_code=410)
+    if row["status"] != "pronto":
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if nome not in resultado_file_names(row):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    data = await STORE.load_named_file(f"{rid}/{nome}")
+    if data is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    mime = resultado_file_mimes(row).get(nome) or EXT_MIME.get(
+        os.path.splitext(nome)[1].lower(), "application/octet-stream")
+    return Response(data, media_type=mime)
+
+
 async def health(request: Request):
     counts = await STORE.counts()
     posts = await STORE.posts_counts()
@@ -1048,11 +1362,13 @@ app = Starlette(routes=[
     Route("/worker/pending", worker_pending, methods=["GET"]),
     Route("/worker/claim", worker_claim, methods=["POST"]),
     Route("/worker/complete", worker_complete, methods=["POST"]),
+    Route("/worker/complete-multi", worker_complete_multi, methods=["POST"]),
     Route("/worker/fail", worker_fail, methods=["POST"]),
     Route("/worker/posts/pending", worker_posts_pending, methods=["GET"]),
     Route("/worker/posts/update", worker_posts_update, methods=["POST"]),
     Route("/worker/import", worker_import, methods=["POST"]),
     Route("/files/{rid}", serve_file, methods=["GET"]),
+    Route("/files/{rid}/{nome}", serve_named_file, methods=["GET"]),
 ])
 
 if __name__ == "__main__":
