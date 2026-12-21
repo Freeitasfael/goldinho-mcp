@@ -2,8 +2,9 @@
 
 Servidor MCP remoto do **Goldinho**, o agente pessoal do Rafael. Permite que o
 Claude (claude.ai / Claude Code) peça imagens, vídeos, narrações e músicas ao
-Goldinho — e, desde a v1.3.0, entregue posts prontos do Instagram para o
-Rafael aprovar e o Goldinho publicar ou agendar.
+Goldinho — desde a v1.3.0, entregue posts prontos do Instagram para o
+Rafael aprovar e o Goldinho publicar ou agendar — e, desde a v1.4.0, busque
+vídeos reais de destinos de viagem em bancos gratuitos (Pexels/Pixabay).
 
 ## Ferramentas
 
@@ -14,6 +15,15 @@ Rafael aprovar e o Goldinho publicar ou agendar.
   cantada pelo StorySong Studio, retorna um id
 - `status_pedido(id)` — recebe o resultado (imagem volta na conversa;
   vídeo/áudio/música retornam link de download válido por 7 dias)
+- `buscar_video_banco(destino, termos_extras?, orientacao?, quantidade?,
+  duracao_min_s?, duracao_max_s?, resolucao_min?)` — busca e baixa vídeos
+  reais de um destino de viagem nos bancos Pexels e Pixabay (licença de uso
+  comercial gratuita; nunca redes sociais), para fundo de anúncios de
+  pacotes. Retorna um id; o `status_pedido` entrega a lista com link de
+  download de cada MP4, fonte, autor, licença, duração, resolução,
+  miniatura, nota estética e flags de pessoas/texto. A busca analisa
+  quadros de cada vídeo (descarta pessoas em destaque, texto/marca d'água,
+  logotipos, vídeos tremidos ou de baixa qualidade) e leva 5–15 min
 - `entregar_post(titulo, legenda, conta?, imagens, agendar_para?, texto_alternativo?)`
   — entrega um post pronto (1–10 imagens por `pedido_id` de imagens já
   prontas ou por URL pública); retorna um id de post
@@ -39,6 +49,20 @@ passa — nunca some nem fica "pendente para sempre". Falha definitiva vira
    pedido (`/worker/claim`), gera até 3 assets em paralelo e envia o
    resultado em `/worker/complete` — ou o motivo em `/worker/fail`.
 3. O Claude chama `status_pedido(id)` e recebe o asset ou o estado real.
+
+Buscas de vídeo de banco (`tipo='video_banco'`) seguem a mesma fila: o
+worker roda `video_banco.py buscar` (consultas em pt-BR e inglês nas APIs
+do Pexels e do Pixabay, filtros de duração/orientação/resolução, download
+dos candidatos e extração de quadros), analisa as folhas de contato,
+descarta os inadequados e conclui com `/worker/complete-multi` — vários
+arquivos nomeados (MP4s + miniaturas, até 70 arquivos de até 200MB) mais
+um `resultado` com os metadados de cada vídeo. Os arquivos são servidos em
+`/files/{id}/{nome}` (só os nomes do resultado; fora da lista, 404) e o
+`status_pedido` monta a lista completa, com até 10 miniaturas na conversa.
+Um registro local de ids já baixados por destino evita repetir vídeos em
+buscas futuras. As chaves das APIs vivem nas credenciais registradas
+`custom.pexels`/`custom.pixabay` do Goldinho — nunca no servidor nem no
+texto do pedido. Sem SQL nem variável nova no servidor.
 
 Posts seguem o mesmo padrão, com uma trava a mais: o Claude chama
 `entregar_post` → o post fica `pendente` (aguardando aprovação) → o Goldinho
