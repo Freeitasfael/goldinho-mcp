@@ -4,7 +4,9 @@ Servidor MCP remoto do **Goldinho**, o agente pessoal do Rafael. Permite que o
 Claude (claude.ai / Claude Code) peça imagens, vídeos, narrações e músicas ao
 Goldinho — desde a v1.3.0, entregue posts prontos do Instagram para o
 Rafael aprovar e o Goldinho publicar ou agendar — e, desde a v1.4.0, busque
-vídeos reais de destinos de viagem em bancos gratuitos (Pexels/Pixabay).
+vídeos reais de destinos de viagem em bancos gratuitos (Pexels/Pixabay) —
+e, desde a v1.5.0, busque vídeos públicos do TikTok/Instagram para uso
+pessoal do Rafael (referência/estudo/acervo, nunca anúncios).
 
 ## Ferramentas
 
@@ -24,6 +26,16 @@ vídeos reais de destinos de viagem em bancos gratuitos (Pexels/Pixabay).
   miniatura, nota estética e flags de pessoas/texto. A busca analisa
   quadros de cada vídeo (descarta pessoas em destaque, texto/marca d'água,
   logotipos, vídeos tremidos ou de baixa qualidade) e leva 5–15 min
+- `buscar_video_social(destino, termos_extras?, plataformas?, orientacao?,
+  quantidade?, uso_pessoal)` — busca e baixa vídeos **públicos** do TikTok
+  e/ou Instagram de um destino/tema, **só para uso pessoal** do Rafael
+  (`uso_pessoal=true` é obrigatório; sem isso o pedido é recusado). São
+  vídeos de terceiros sem licença comercial — nunca para anúncios (a rota
+  de anúncio é `buscar_video_banco`). Retorna um id; o `status_pedido`
+  entrega a lista com link de download de cada MP4, plataforma, autor,
+  link original, duração, resolução, miniatura, nota estética e flags,
+  com o aviso de uso pessoal. Leva 10–25 min (busca nas plataformas +
+  análise de quadros)
 - `entregar_post(titulo, legenda, conta?, imagens, agendar_para?, texto_alternativo?)`
   — entrega um post pronto (1–10 imagens por `pedido_id` de imagens já
   prontas ou por URL pública); retorna um id de post
@@ -63,6 +75,21 @@ Um registro local de ids já baixados por destino evita repetir vídeos em
 buscas futuras. As chaves das APIs vivem nas credenciais registradas
 `custom.pexels`/`custom.pixabay` do Goldinho — nunca no servidor nem no
 texto do pedido. Sem SQL nem variável nova no servidor.
+
+Buscas sociais (`tipo='video_social'`, v1.5.0) seguem o mesmo desenho: o
+worker roda `video_social.py buscar`, que descobre candidatos nas páginas
+públicas de busca/tag do TikTok e de hashtag do Instagram (sem login —
+nunca contorna login, captcha ou paywall; bloqueios viram avisos e, se
+nenhuma plataforma responder, sai com código 5 `SEM_CANDIDATOS`), baixa
+até `min(20, quantidade*3)` candidatos com yt-dlp (MP4 até 1080p de
+altura, timeout de 120s por vídeo), filtra orientação e duração (3–90s),
+extrai quadros e conclui com o mesmo `/worker/complete-multi`. A análise
+visual descarta vídeos com pessoas em destaque, texto/marca d'água ou
+baixa qualidade — o script nunca remove marca d'água nem edita o vídeo
+para apagar texto. Um registro local (`tiktok:<id>`, `instagram:<code>`
+por destino) evita repetir downloads. O `status_pedido` entrega a lista
+com o aviso "Uso pessoal — vídeos de terceiros sem licença comercial;
+não usar em anúncios".
 
 Posts seguem o mesmo padrão, com uma trava a mais: o Claude chama
 `entregar_post` → o post fica `pendente` (aguardando aprovação) → o Goldinho
