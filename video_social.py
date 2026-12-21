@@ -153,6 +153,44 @@ def buscar_html(url: str) -> str:
     return corpo
 
 
+def descobrir_youtube(consultas: list[str], limite: int = 30) -> tuple[list[dict], list[str]]:
+    """Descoberta no YouTube via yt-dlp ytsearch (sem login)."""
+    candidatos: list[dict] = []
+    avisos: list[str] = []
+    vistos: set[str] = set()
+    cmd_base, env = comando_ytdlp()
+    proxy = env.get("https_proxy") or env.get("HTTPS_PROXY") or env.get("http_proxy")
+    for consulta in consultas[:2]:
+        cmd = cmd_base + ["--flat-playlist", "--no-warnings", "-J",
+                          "--socket-timeout", "30"]
+        if proxy:
+            cmd += ["--proxy", proxy]
+        cmd.append(f"ytsearch15:{consulta}")
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=120, env=env)
+            dados = json.loads(proc.stdout or "{}")
+        except Exception as e:
+            avisos.append(f"youtube: busca falhou ({type(e).__name__})")
+            continue
+        for entrada in dados.get("entries") or []:
+            vid = entrada.get("id") or ""
+            if not vid or vid in vistos:
+                continue
+            vistos.add(vid)
+            candidatos.append({
+                "plataforma": "youtube", "id_original": vid,
+                "autor": entrada.get("channel") or entrada.get("uploader") or "",
+                "pagina_url": f"https://www.youtube.com/watch?v={vid}",
+                "titulo": (entrada.get("title") or "")[:160],
+            })
+            if len(candidatos) >= limite:
+                return candidatos, avisos
+    if not candidatos:
+        avisos.append("youtube: nenhuma busca retornou candidatos")
+    return candidatos, avisos
+
+
 def descobrir(plataforma: str, urls: list[str], limite: int = 40) -> tuple[list[dict], list[str]]:
     extrair = extrair_urls_tiktok if plataforma == "tiktok" else extrair_urls_instagram
     candidatos: list[dict] = []
@@ -292,9 +330,9 @@ def processar_candidato(c: dict, pasta: str, *, orientacao: str) -> dict:
 
 def cmd_buscar(args) -> int:
     plataformas = [p.strip().lower() for p in (args.plataformas or "").split(",")
-                   if p.strip().lower() in ("tiktok", "instagram")]
+                   if p.strip().lower() in ("tiktok", "instagram", "youtube")]
     if not plataformas:
-        plataformas = ["tiktok", "instagram"]
+        plataformas = ["tiktok", "instagram", "youtube"]
     urls = montar_urls_descoberta(args.destino, args.termos)
     registro = carregar_registro(args.registro)
     ja_baixados = set(registro.get(normalizar_destino(args.destino), []))
@@ -303,7 +341,10 @@ def cmd_buscar(args) -> int:
     avisos: list[str] = []
     por_plataforma = {}
     for plataforma in plataformas:
-        achados, avisos_p = descobrir(plataforma, urls[plataforma])
+        if plataforma == "youtube":
+            achados, avisos_p = descobrir_youtube(urls["consultas"])
+        else:
+            achados, avisos_p = descobrir(plataforma, urls[plataforma])
         por_plataforma[plataforma] = len(achados)
         avisos.extend(avisos_p)
         descobertos.extend(achados)
@@ -361,13 +402,18 @@ def _candidato_de_url(url: str, plataforma_hint: str = "", autor_hint: str = "")
     if not url.lower().startswith(("http://", "https://")):
         return None
     plataforma = plataforma_hint.strip().lower()
-    if plataforma not in ("tiktok", "instagram"):
+    if plataforma not in ("tiktok", "instagram", "youtube"):
         plataforma = "tiktok" if "tiktok.com" in url else (
-            "instagram" if "instagram.com" in url else "")
+            "instagram" if "instagram.com" in url else (
+                "youtube" if ("youtube.com" in url or "youtu.be" in url) else ""))
     if not plataforma:
         return None
-    m = re.search(r"/video/(\d+)", url) if plataforma == "tiktok" else re.search(
-        r"/(?:reel|p|tv)/([A-Za-z0-9_-]+)", url)
+    if plataforma == "tiktok":
+        m = re.search(r"/video/(\d+)", url)
+    elif plataforma == "instagram":
+        m = re.search(r"/(?:reel|p|tv)/([A-Za-z0-9_-]+)", url)
+    else:
+        m = re.search(r"(?:[?&]v=|/shorts/|youtu\.be/)([A-Za-z0-9_-]{6,})", url)
     autor = autor_hint.strip().lstrip("@")
     if plataforma == "tiktok" and not autor:
         ma = re.search(r"tiktok\.com/@([^/?#]+)", url)
